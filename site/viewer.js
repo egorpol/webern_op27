@@ -4,8 +4,8 @@
 // public domain where they are, or their own copy of the IMSLP PDF. Zones come
 // from the MEI. Playback runs Verovio's MIDI through player.js, off by default.
 
-const VEROVIO_URL = 'https://cdn.jsdelivr.net/npm/verovio@6.3.0/dist/verovio-toolkit-wasm.js';
-const VEROVIO_SRI = 'sha384-7oICD/hf52uWdE8X0lMFqe7iIspaUj3aQjeZUnBQZpxjrZcHtqlRd3C78cje2e19';
+const VEROVIO_URL = 'https://cdn.jsdelivr.net/npm/verovio@6.4.1/dist/verovio-toolkit-wasm.js';
+const VEROVIO_SRI = 'sha384-hzhma/xoJaEwUDLEd6OT7wWvVK1Tuj9yic8bwZJZIfY8U0G/RSkmFCGBZYm9AOWI';
 // pdf.js 6 decodes this scan's fax-encoded images with wasm/jbig2.wasm, which
 // cdnjs does not carry; jsDelivr serves the whole npm package.
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.3.289/';
@@ -16,7 +16,8 @@ const SCAN_CONFIRMED = 'webern-op27-scan-confirmed';
 // The layout of camat_v2's facsimile notebook: one rendered page per printed page.
 const VEROVIO_OPTIONS = {
   breaks: 'encoded', adjustPageHeight: true, footer: 'none', svgViewBox: true, condense: 'none',
-  scale: 35, spacingLinear: 0.25, spacingNonLinear: 0.6, minLastJustification: 0,
+  scale: 35, spacingLinear: 0.25, spacingNonLinear: 0.6,
+  spacingStaff: 14, spacingBraceGroup: 16, dynamDist: 1.5, minLastJustification: 0,
 };
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -182,7 +183,9 @@ function scoreMessage(text) {
 function setStatus(text, id = '') {
   const code = document.createElement('code');
   code.textContent = id;
-  $('status').replaceChildren(id ? `${text} · ` : text, code);
+  const out = $('status');
+  out.replaceChildren(id ? `${text} · ` : text, code);
+  out.title = id ? `${text} · ${id}` : text;
 }
 
 async function showMovement(key) {

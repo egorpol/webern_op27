@@ -6,6 +6,6 @@ pandas==2.3.3
 scipy==1.18.1
 soundfile==0.14.0
 synctoolbox==1.4.2
-verovio==6.3.0
+verovio==6.4.1
 # Pin the JIT runtime too: synctoolbox uses its disk cache.
 numba==0.65.1

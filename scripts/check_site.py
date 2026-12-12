@@ -107,7 +107,7 @@ def printed_tempo(movement: str) -> tuple[float, str, str]:
 
 
 def expected_graces(movement: str, repeats: bool = True) -> dict[str, str]:
-    """The viewer's data-grace* values, from Verovio 6.3's MIDI and time map.
+    """The viewer's data-grace* values, from Verovio 6.4.1's MIDI and time map.
 
     The viewer finds bar starts in the MEI layers and main notes by id; here a bar
     start is a time-map measureOn and the main notes are the notes that start where

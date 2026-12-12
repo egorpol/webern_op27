@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Probe offline bar alignment for Loriod's 1961 Webern Op. 27 recording.
 
-Use Verovio 6.3.0's expanded MIDI and measure time map, and compare symbolic
+Use Verovio 6.4.1's expanded MIDI and measure time map, and compare symbolic
 MIDI features (A) with the viewer's piano samples rendered to audio (B).
 Both use synctoolbox chroma + DLNCO multi-resolution DTW. Bar lines are
 interpolated between aligned *note onsets*, including bars beginning in rests.
@@ -92,8 +92,8 @@ def write_json(path: Path, value) -> None:
 
 def versions() -> dict:
     result = {name: importlib.metadata.version(name) for name in PACKAGES}
-    if result["verovio"] != "6.3.0":
-        raise ValueError(f"Verovio must be 6.3.0, found {result['verovio']}")
+    if result["verovio"] != "6.4.1":
+        raise ValueError(f"Verovio must be 6.4.1, found {result['verovio']}")
     result["python"] = sys.version.split()[0]
     result["ffmpeg"] = subprocess.check_output(
         ["ffmpeg", "-version"], text=True).splitlines()[0]
@@ -106,8 +106,8 @@ def load_scores() -> dict:
     for movement in MOVEMENTS:
         path = REPO / "mei" / f"webern-op27-{movement}.mei"
         toolkit = verovio.toolkit()
-        if toolkit.getVersion().split("-")[0] != "6.3.0":
-            raise ValueError("Verovio toolkit does not match 6.3.0")
+        if toolkit.getVersion().split("-")[0] != "6.4.1":
+            raise ValueError("Verovio toolkit does not match 6.4.1")
         toolkit.setOptions({"expandNever": False})
         if not toolkit.loadFile(str(path)):
             raise ValueError(f"Cannot load {path}")

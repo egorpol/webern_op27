@@ -2,6 +2,8 @@
 
 Verovio problems found while encoding this edition. Unless its entry says otherwise, each was confirmed on 2026-10-17 with Verovio 6.3.0 (`6.3.0-425dd7b`, the latest release) and the development version (`6.4.0-dev-3c322ca`, 2026-10-16), then filed on [rism-digital/verovio](https://github.com/rism-digital/verovio/issues) or added to an existing issue. Minimal examples and analysis are in the linked issues.
 
+*Recheck, 2026-12-12 (Verovio `6.4.1-fbe8f46`):* the pinned viewer and aligner environment were upgraded from Verovio 6.3.0 to 6.4.1. All three movements preserve their 9 pages (`3/1/5`) and byte-identical MIDI and timemaps in both repeat modes, and all eight Verovio behaviours below (including the `@mm.dots` 4/3 scaling) remain unchanged under 6.4.1; all documented edition workarounds remain in place.
+
 ## Verovio
 
 - **Text extenders ignore `@lform`, `@lsegs` and `@lwidth`.** Movement I, the dashed lines after "rit.": Verovio draws one fixed dash pattern, about 1.6 times sparser than the print. [#4508](https://github.com/rism-digital/verovio/issues/4508) (feature request).
