@@ -32,7 +32,8 @@
       <label><input type="checkbox" id="mark-notes"> Mark all notes</label>
       <label><input type="checkbox" id="measure-boxes"> Bar boxes</label>
     </fieldset>
-    <div id="player" hidden class="player" role="group" aria-label="MIDI playback" data-state="idle" data-position="0" data-bpm="" data-midi-notes="" data-midi-renders="0" data-follow="false" data-measure="" data-movement="" data-repeats="true">
+    <div id="player" hidden class="player" role="group" aria-label="MIDI playback" data-state="idle" data-position="0" data-bpm="" data-midi-notes="" data-midi-renders="0" data-follow="false" data-measure="" data-movement="" data-repeats="true" data-source="midi" data-pass="">
+      <select id="playback-source" aria-label="Playback source" hidden><option value="midi">MIDI (Verovio)</option></select>
       <button type="button" id="play" disabled>Play</button>
       <button type="button" id="stop" disabled>Stop</button>
       <output id="player-position" aria-label="Playback bar">–</output>
@@ -43,6 +44,22 @@
     </div>
     <output id="status" aria-live="polite">Hover a bar or a symbol to see its bar number and xml:id.</output>
   </nav>
+
+  <section id="recording-panel" class="recording-panel" hidden aria-label="Recording player">
+    <div id="recording-stage" hidden>
+      <div id="recording-consent-box" hidden>
+        <p>Loading the embedded player connects your browser to YouTube and shares your IP address with Google.</p>
+        <button type="button" id="recording-consent" class="button">Load YouTube player</button>
+      </div>
+      <div id="recording-yt" hidden></div>
+      <audio id="recording-audio" preload="metadata" hidden></audio>
+    </div>
+    <div id="recording-meta">
+      <p id="recording-credit"></p>
+      <p id="recording-status" role="status"></p>
+      <div id="calibration-host"></div>
+    </div>
+  </section>
 
   <main class="panes">
     <section class="pane" aria-label="Score">

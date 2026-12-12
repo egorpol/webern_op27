@@ -1,6 +1,6 @@
 # Recording/score linking: plan
 
-Status: plan, 2026-11-15. Nothing is built yet. This repo is the study; the sync module is meant to move into CAMAT and the DdT 1/11 edition later.
+Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, YouTube + `HTMLMediaElement` adapters, viewer recording mode, and `tools/calibrate.js`) built on 2026-11-15 / 2026-12-12; `site/recordings/index.json` stays empty on Pages until session 3 audits all 165 anchors. This repo is the study; the sync module is meant to move into CAMAT and the DdT 1/11 edition later.
 
 ## Decisions
 
@@ -27,7 +27,7 @@ Status: plan, 2026-11-15. Nothing is built yet. This repo is the study; the sync
   - The report reads Directive 2011/77/EU's 70-year term as applying only to rights still alive on 1 Nov 2013. A 1961 publication's 50-year term ended in 2011, so on that reading the recording is public domain in the EU.
   - A reviewer (Cursor auto, 2026-11-15) read it as protected until about 2031. That is unresolved: the EUR-Lex text could not be fetched. It matters only for the local reference copy, which the plan never redistributes.
   - Protected in the US until about 2067 (Music Modernization Act). §85(1) UrhG gives a rip no new producer's right.
-- **YouTube** (2026-11-15): all three Loriod IDs answer oEmbed 200; the channel is "Yvonne Loriod – Topic".
+- **YouTube** (2026-11-15; re-probed 2026-12-12): all three Loriod IDs answer oEmbed 200 and live watch/embed probes report `status: OK`, `playableInEmbed: true` on `youtube-nocookie.com` (`I` 97 s, `II` 39 s, `III` 179 s; channel "Yvonne Loriod – Topic").
   - From the research report, not re-checked: the API Developer Policies bar downloading or caching (III.E.1.a) and separating or modifying the audio (III.I.7). The player must be at least 200×200 px.
   - The report concludes that tapping bar times by hand over the embed is allowed, but aligning the YouTube audio itself is not.
 - **Drift between transfers:** the reference copy's onset spans are 0.8–1.6% shorter than in Cook & Sapp's transfer of the same recording, in all three movements. These are coarse −30 dB gate figures, but the sign is the same each time. A YouTube transfer may differ the same way, so each video needs an offset and a rate correction, not just an offset. Over movement I, a 1% rate error is about 0.9 s, roughly half a bar.
@@ -117,8 +117,8 @@ Status: plan, 2026-11-15. Nothing is built yet. This repo is the study; the sync
 ## Build sessions (one deliverable each)
 
 1. **Aligner probe** (done 2026-11-15, see Facts). Set up the venv, write the fetch step for the reference copy (checked against the SHA-256), segment it, run the DTW and write the click track. Deliverable: bar anchors for all three movements and a short report. Hand off after the report. (Delegable: the script from this spec.)
-2. **Tap/correct page plus ground truth.** You tap the reference copy (about 165 bars, roughly 30–45 minutes). Then score the aligner and correct the anchors. Deliverable: the corrected `loriod-1961.json` without sources, and the accuracy numbers.
-3. **Viewer integration.** `recording-sync.js`, the YouTube adapter, the source switch, click-to-load and the calibration mode. You tap 5–10 anchors per video, then the offset and rate are fitted. Deliverable: recording mode working locally. (Delegable: the module and adapters.)
+2. **Viewer integration & YouTube calibration (Option C, built 2026-12-12).** `site/recording-sync.js` (host-neutral, `HTMLMediaElement` + `youtube-nocookie.com` IFrame adapters with clock smoothing, seek-in-flight guard, and pre-roll ad guard), viewer recording mode (`site/index.html`, `site/viewer.css`, `site/viewer.js`, committed empty `site/recordings/index.json`), opt-in dev flags in `scripts/build_site.py` (`--recording`, `--audio`, `--calibrate`), and non-deployed `tools/calibrate.js`. Next human step: play the local draft build (`?calibrate=1`), tap 5–10 crisp downbeats per YouTube video, check `maxResidual ≤ 80 ms`, and save raw `(measure, pass, ytTime)` taps.
+3. **Full 165-bar reference audit & ground truth.** Using ffmpeg-sliced per-movement WAVs (preserving leading silence; raw `loriod-1961.mp3` is an invalid concatenated MP3) on the real viewer + `HTMLMediaElement` adapter with a non-deployed tap/correct overlay (blind-tap mode + 0.5× pitch-preserved playback + click check), tap/correct all ~165 bars (30–45 min), score the DTW aligner, auto-refit YouTube `(offset, rate)` from the saved taps, and publish audited `site/recordings/loriod-1961.json`.
 4. **Tests, docs, release.**
    - `check_site.py` (Playwright, real page): add a recording-mode scenario. It uses an `audio` source pointing at a generated silent WAV served with the test site, so no YouTube runs in tests, seeks to anchor times, and checks the lit bar box.
    - A data check, which can live in `validate.py`, confirms that every anchor resolves to a `measureOn` id and that times increase within each movement.

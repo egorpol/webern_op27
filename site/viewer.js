@@ -44,7 +44,12 @@ const settings = { playback: false, markNotes: false, measureBoxes: false };
 const playback = {
   engine: null, ready: null, context: null, token: 0, state: 'idle', loadingMovement: true,
   percent: 100, repeats: true, engineModel: null, renders: 0, q: 0, start: null, pinAtPlay: null,
-  follow: false, active: new Set(), event: 0, measure: null,
+  follow: false, active: new Set(), event: 0, measure: null, pass: null,
+};
+const recording = {
+  catalog: null, entries: [], entry: null, json: null, module: null, consent: false,
+  selectionToken: 0, cueToken: 0, sync: null, type: null, calibration: null,
+  ready: false, playing: false, cursor: false,
 };
 const models = new Map();
 const pagesReady = fetch('facsimiles/ue1937/pages.json').then((r) => {
@@ -196,6 +201,7 @@ async function showMovement(key) {
       playback.loadingMovement = false;
       playerState('idle');
       showPage(state.page);
+      if (recording.entry) cueRecording();
     }
     return;
   }
@@ -209,7 +215,7 @@ async function showMovement(key) {
   model.pageCount = toolkit.getPageCount();
   Object.assign(state, { mvt: key, model, pinned: null, annot: null });
   playback.loadingMovement = false;
-  $('repeats-label').hidden = !model.hasRepeats;
+  $('repeats-label').hidden = Boolean(recording.entry) || !model.hasRepeats;
   $('player').dataset.movement = key;
   playerState('idle');
   updateTempo();
@@ -217,6 +223,7 @@ async function showMovement(key) {
   $('edition').textContent = model.edition;
   renderAnnots(model);
   showPage(1);
+  if (recording.entry) cueRecording();
 }
 
 function showPage(page) {
@@ -319,6 +326,7 @@ function applySettings() {
     el.classList.toggle('show-boxes', settings.measureBoxes);
   }
   $('player').hidden = !settings.playback;
+  $('recording-panel').hidden = !settings.playback || !recording.entry;
   applyHighlights();
 }
 
@@ -328,6 +336,7 @@ function pin(measureId, { hash = true } = {}) {
   if (!measure) return;
   stopFollowing();
   state.pinned = measureId;
+  recording.calibration?.pin(measureId);
   if (hash) history.replaceState(null, '', `#${model.key}/${measure.n}`);
   if (measure.page !== state.page) showPage(measure.page);
   else applyHighlights();
@@ -370,8 +379,10 @@ function inspect(target) {
 function playerState(value) {
   playback.state = value;
   $('player').dataset.state = value;
-  $('play').textContent = value === 'loading' ? 'Loading…' : value === 'playing' ? 'Pause' : 'Play';
-  $('play').disabled = playback.loadingMovement || !current() || value === 'loading';
+  const playing = recording.entry ? recording.playing : value === 'playing';
+  $('play').textContent = value === 'loading' ? 'Loading…' : playing ? 'Pause' : 'Play';
+  const needsYouTubePlayer = !recording.ready && recordingSource()?.type === 'youtube';
+  $('play').disabled = playback.loadingMovement || !current() || value === 'loading' || needsYouTubePlayer;
   $('stop').disabled = playback.loadingMovement || !current() || value === 'idle';
 }
 
@@ -382,28 +393,34 @@ function stopFollowing() {
 
 function clearPlaying() {
   for (const root of [$('score'), $('zones')]) {
-    root.querySelectorAll('.is-playing').forEach((n) => n.classList.remove('is-playing'));
+    root.querySelectorAll('.is-playing, .is-playing-bar').forEach((n) => n.classList.remove('is-playing', 'is-playing-bar'));
   }
 }
 
 function applyPlaying() {
   clearPlaying();
-  if (playback.state !== 'playing') return;
-  const model = current();
-  for (const raw of playback.active) {
-    const id = model.playingIds.get(raw);
-    if (id) svgNodes(id).forEach((n) => n.classList.add('is-playing'));
+  if (recording.entry) {
+    if (!recording.cursor || !playback.measure) return;
+    $('score').querySelector(`g.measure#${CSS.escape(playback.measure)} > rect.measure-box`)?.classList.add('is-playing-bar');
+  } else {
+    if (playback.state !== 'playing') return;
+    const model = current();
+    for (const raw of playback.active) {
+      const id = model.playingIds.get(raw);
+      if (id) svgNodes(id).forEach((n) => n.classList.add('is-playing'));
+    }
   }
   for (const rect of $('zones').children) rect.classList.toggle('is-playing', rect.dataset.measure === playback.measure);
 }
 
-function showPosition(q, measureId = playback.measure) {
+function showPosition(q, measureId = playback.measure, pass = playback.pass) {
   playback.q = q;
   playback.measure = measureId;
+  playback.pass = pass;
   const model = current();
   const measure = model?.measures.get(measureId);
-  Object.assign($('player').dataset, { position: q, measure: measure?.n || '' });
-  const text = measure ? `Bar ${measure.n} / ${model.lastBar}` : '–';
+  Object.assign($('player').dataset, { position: q, measure: measure?.n || '', pass: pass ?? '' });
+  const text = measure ? `Bar ${measure.n} / ${model.lastBar}${pass > 1 ? ` (pass ${pass})` : ''}` : '–';
   if ($('player-position').textContent !== text) $('player-position').textContent = text;
 }
 
@@ -435,6 +452,11 @@ function resetCursor(q, measure) {
 }
 
 function stopPlayback(movementSwitch = false) {
+  if (recording.entry) {
+    stopRecording(movementSwitch);
+    if (movementSwitch) setStatus(STATUS_HINT);
+    return;
+  }
   ++playback.token; // Pending imports/sample loads may finish, but cannot start.
   const start = !movementSwitch && playback.start;
   playback.engine?.stop(start?.q || 0);
@@ -589,6 +611,7 @@ const PLAYBACK_CACHE = ['midi', 'timemap', 'playingIds', 'playbackMap', 'measure
 // Repeats off = Verovio's expandNever: MIDI and timemap play the written order once. Verovio applies
 // it at loadData, so a movement with repeats reloads; the score drawing and the page cache do not change.
 function setRepeats(value) {
+  if (recording.entry) return;
   playback.repeats = value;
   try { localStorage.setItem(PLAYBACK_SETTINGS.repeats, value ? '1' : '0'); } catch { /* not remembered */ }
   if (!toolkit) return;
@@ -609,6 +632,7 @@ function showTempo({ bpm }) {
 }
 
 function updateTempo() {
+  if (recording.entry) return;
   const model = current(), bpm = model?.midi?.header.tempos[0]?.bpm;
   if (document.activeElement !== $('tempo-number')) $('tempo-number').value = playback.percent;
   $('tempo-base').textContent = model ? `100 % = ${model.tempoMark}` : '';
@@ -617,6 +641,7 @@ function updateTempo() {
 }
 
 function setGlobalTempo(value) {
+  if (recording.entry) return;
   playback.percent = value;
   $('tempo').value = $('tempo-number').value = value;
   updateTempo();
@@ -625,6 +650,7 @@ function setGlobalTempo(value) {
 
 async function togglePlayback() {
   if (!settings.playback || !current() || playback.loadingMovement || playback.state === 'loading') return;
+  if (recording.entry) return toggleRecording();
   const newPin = state.pinned && state.pinned !== playback.pinAtPlay;
   if (playback.state === 'playing' && !newPin) {
     showPosition(playback.engine.pause());
@@ -673,6 +699,295 @@ async function togglePlayback() {
     const reason = /[.!?]$/.test(error.message) ? error.message : `${error.message}.`;
     setStatus(`Playback could not start: ${reason} Press Play to retry.`);
   }
+}
+
+// ---------------------------------------------------------------- recordings
+
+async function fetchJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return response.json();
+}
+
+async function showRecordingChoices() {
+  const select = $('playback-source');
+  if (!settings.playback) { select.hidden = true; return; }
+  try {
+    recording.catalog ??= fetchJson('recordings/index.json').then(({ recordings }) => recordings);
+    const entries = await recording.catalog;
+    if (!settings.playback || !entries.length) return;
+    recording.entries = entries;
+    if (select.options.length === 1) {
+      for (const { id, label } of entries) select.add(new Option(label, id));
+    }
+    select.hidden = false;
+  } catch (error) {
+    recording.catalog = null;
+    if (settings.playback) setStatus(`Recording choices could not be loaded. ${error.message}`);
+  }
+}
+
+function setPlaybackSourceUi() {
+  const isRecording = Boolean(recording.entry);
+  const player = $('player');
+  player.dataset.source = isRecording ? 'recording' : 'midi';
+  player.dataset.midiRenders = isRecording ? '0' : String(playback.renders);
+  player.dataset.repeats = String(isRecording || playback.repeats);
+  player.setAttribute('aria-label', isRecording ? 'Recording playback' : 'MIDI playback');
+  $('tempo').disabled = $('tempo-number').disabled = isRecording;
+  $('repeats-label').hidden = isRecording || !current()?.hasRepeats;
+  $('player-note').hidden = isRecording;
+  $('recording-panel').hidden = !isRecording || !settings.playback;
+  if (isRecording) {
+    $('tempo-base').textContent = '';
+    showTempo({ bpm: '' });
+  } else updateTempo();
+}
+
+function setRecordingExpansion(enabled) {
+  if (!toolkit || playback.repeats) return;
+  toolkit.setOptions({ expandNever: !enabled });
+  const model = current();
+  if (enabled) {
+    if (model) delete model.measureTimemap;
+    for (const ready of models.values()) {
+      ready.then((cached) => { if (cached !== model) delete cached.measureTimemap; }, () => {});
+    }
+  }
+  if (model?.hasRepeats && !playback.loadingMovement && !toolkit.loadData(model.text)) {
+    scoreMessage(`Verovio could not load movement ${model.key}.`);
+  }
+}
+
+function cacheMeasureTimemap(model) {
+  model.measureTimemap ??= toolkit.renderToTimemap({ includeMeasures: true });
+  return model.measureTimemap;
+}
+
+function recordingSource() {
+  return recording.json?.movements?.[state.mvt]?.sources?.[0];
+}
+
+function stopRecording(movementSwitch) {
+  if (movementSwitch || !recording.ready) {
+    ++recording.cueToken;
+    recording.calibration?.destroy();
+    recording.calibration = null;
+  }
+  recording.playing = false;
+  const start = !movementSwitch && playback.start;
+  stopFollowing();
+  if (recording.ready) recording.sync?.stop(start?.q ?? 0);
+  else {
+    disposeRecordingTransport();
+    if (!movementSwitch) {
+      ++recording.selectionToken;
+      if (recordingSource()?.type === 'youtube') {
+        $('recording-consent-box').hidden = false;
+        $('recording-yt').hidden = true;
+      }
+    }
+  }
+  if (movementSwitch) {
+    recording.ready = false;
+    playback.start = playback.pinAtPlay = null;
+  }
+  recording.cursor = false;
+  playback.active.clear();
+  showPosition(start?.q ?? 0, start?.id ?? null, start ? 1 : null);
+  clearPlaying();
+  playerState('idle');
+  const measure = current()?.measures.get(start?.id);
+  if (measure && measure.page !== state.page) showPage(measure.page);
+  if (!movementSwitch) $('recording-status').textContent = 'Stopped.';
+}
+
+function disposeRecordingTransport() {
+  recording.sync?.destroy();
+  recording.sync = null;
+  recording.type = null;
+}
+
+function recordingError(error) {
+  recording.playing = false;
+  stopFollowing();
+  playerState('error');
+  $('recording-status').textContent = error.message;
+}
+
+async function selectRecording(id) {
+  const token = ++recording.selectionToken;
+  const wasRecording = Boolean(recording.entry);
+  stopPlayback(true);
+  disposeRecordingTransport();
+  recording.json = recording.module = null;
+  recording.entry = id === 'midi' ? null : recording.entries.find((entry) => entry.id === id) ?? null;
+  if (Boolean(recording.entry) !== wasRecording) setRecordingExpansion(Boolean(recording.entry));
+  setPlaybackSourceUi();
+  if (!recording.entry) { playerState('idle'); return; }
+  $('recording-stage').hidden = true;
+  $('recording-credit').textContent = '';
+  $('recording-status').textContent = 'Loading recording timings…';
+  playerState('loading');
+  try {
+    const [json, module] = await Promise.all([fetchJson(recording.entry.file), import('./recording-sync.js')]);
+    if (token !== recording.selectionToken) return;
+    Object.assign(recording, { json, module });
+    return await cueRecording();
+  } catch (error) {
+    if (token === recording.selectionToken) recordingError(error);
+  }
+}
+
+function recordingBar(measure, pass, { q }) {
+  if (playback.loadingMovement) return;
+  recording.cursor = true;
+  showPosition(q, measure, pass);
+  const bar = current().measures.get(measure);
+  if (playback.follow && bar && bar.page !== state.page) {
+    showPage(bar.page);
+    preRenderNextPage();
+  } else applyPlaying();
+}
+
+const RECORDING_STATUS = {
+  idle: 'Ready to play.', playing: 'Playing.', paused: 'Paused.',
+  ad: 'YouTube is playing an ad. Score following will resume after it.', buffering: 'Buffering…',
+  ended: 'Recording ended.',
+};
+
+function recordingTransportState(next) {
+  if (!recording.ready || next === 'error' || next === 'loading') return;
+  if (next === 'paused' && playback.state === 'idle') return;
+  if (next === 'playing') recording.playing = true;
+  else if (['idle', 'paused', 'ended'].includes(next)) recording.playing = false;
+  if (RECORDING_STATUS[next]) $('recording-status').textContent = RECORDING_STATUS[next];
+  playerState(next);
+}
+
+function createRecordingTransport(source) {
+  const { createRecordingSync, createYouTubeAdapter, createMediaElementAdapter } = recording.module;
+  const file = new URL(recording.entry.file, document.baseURI);
+  const adapter = source.type === 'youtube' ? createYouTubeAdapter({ container: $('recording-yt') })
+    : createMediaElementAdapter({
+      element: $('recording-audio'),
+      resolveUrl: (url) => new URL(url, url.startsWith('recordings/') ? document.baseURI : file).href,
+    });
+  recording.type = source.type;
+  recording.sync = createRecordingSync({
+    adapter, onBar: recordingBar,
+    onPosition: (q) => {
+      playback.q = q;
+      $('player').dataset.position = q;
+    },
+    onState: recordingTransportState, onError: recordingError,
+    onEnd: stopFollowing,
+  });
+}
+
+async function mountRecordingCalibration(token, model, anchors) {
+  const cal = new URLSearchParams(location.search);
+  if (!cal.has('calibrate') || cal.get('calibrate') === '0') return;
+  try {
+    const { mountCalibration, applyCalibrationToRecording } = await import('./calibrate.js');
+    if (token !== recording.cueToken) return;
+    recording.calibration = mountCalibration($('calibration-host'), {
+      movement: model.key, anchors, fitFn: recording.module.fitAffineSource,
+      getMeasureNumber: (id) => model.measures.get(id)?.n,
+      getCurrentMediaTime: () => recording.ready ? recording.sync.currentMediaTime() : null,
+      getDiagnostics: () => recording.sync?.getDiagnostics(),
+      seekToMediaTime: (time) => recording.sync.seekToMediaTime(time),
+      getRecording: () => recording.json,
+      filename: recording.entry.file.split('/').at(-1),
+      applyCalibration(calibration) {
+        if (!recording.ready) throw new Error('Load the player before applying calibration.');
+        recording.sync.setSourceTransform(calibration);
+        recording.json = applyCalibrationToRecording(recording.json, model.key, calibration);
+      },
+    });
+    recording.calibration.pin(state.pinned);
+  } catch (error) {
+    if (token === recording.cueToken) $('calibration-host').textContent = `Calibration could not be loaded. ${error.message}`;
+  }
+}
+
+async function cueRecording() {
+  if (!recording.json || !current() || playback.loadingMovement) return;
+  const token = ++recording.cueToken;
+  const model = current(), data = recording.json.movements?.[model.key];
+  const source = recordingSource();
+  const youtube = source?.type === 'youtube', audio = source?.type === 'audio';
+  const stage = $('recording-stage');
+  recording.calibration?.destroy();
+  recording.calibration = null;
+  $('calibration-host').replaceChildren();
+  recording.ready = false;
+  recording.playing = false;
+  if (recording.type !== source?.type) disposeRecordingTransport();
+  stage.hidden = !youtube && !audio;
+  stage.dataset.type = source?.type ?? '';
+  $('recording-consent-box').hidden = !youtube || recording.consent;
+  $('recording-yt').hidden = !youtube || !recording.consent;
+  $('recording-audio').hidden = !audio;
+  const { performer, year, label } = recording.json.recording ?? {};
+  const credit = [performer, year, label].filter(Boolean).join(' · ') || recording.entry.label;
+  $('recording-credit').textContent = youtube ? `${credit} · via YouTube` : credit;
+  try {
+    if (!youtube && !audio) throw new Error(`Movement ${model.key} has no supported recording source.`);
+    const timemap = cacheMeasureTimemap(model);
+    mountRecordingCalibration(token, model, data.anchors);
+    if (youtube && !recording.consent) {
+      $('recording-status').textContent = 'Load the YouTube player to listen.';
+      playerState('idle');
+      return;
+    }
+    $('recording-status').textContent = 'Loading recording…';
+    playerState('loading');
+    if (!recording.sync) createRecordingTransport(source);
+    await recording.sync.load({ movement: model.key, anchors: data.anchors, timemap, source });
+    if (token !== recording.cueToken) return;
+    recording.ready = true;
+    recordingTransportState('idle');
+    return true;
+  } catch (error) {
+    if (token !== recording.cueToken) return;
+    if (youtube) {
+      $('recording-consent-box').hidden = false;
+      $('recording-yt').hidden = true;
+    }
+    recordingError(error);
+  }
+}
+
+async function toggleRecording() {
+  if (!recording.ready) {
+    const ready = recording.json
+      ? recordingSource()?.type === 'audio' && await cueRecording()
+      : await selectRecording(recording.entry.id);
+    if (!ready || recording.type !== 'audio') return;
+  }
+  const newPin = state.pinned && state.pinned !== playback.pinAtPlay;
+  if (recording.playing && !newPin) {
+    recording.sync.pause();
+    recordingTransportState('paused');
+    return;
+  }
+  playback.follow = true;
+  $('player').dataset.follow = 'true';
+  const resume = playback.state === 'paused' && !newPin;
+  recording.playing = true;
+  playerState('buffering');
+  try {
+    if (resume) recording.sync.resume();
+    else {
+      const model = current();
+      const id = state.pinned || [...model.measures.values()].find((m) => m.page === state.page)?.id;
+      playback.pinAtPlay = state.pinned;
+      recording.sync.playFromMeasure(id);
+      playback.start = { id, q: playback.q };
+    }
+    preRenderNextPage();
+  } catch (error) { recordingError(error); }
 }
 
 // ---------------------------------------------------------------- notes
@@ -966,7 +1281,13 @@ function readSettings() {
 
 function changeSetting(name, value) {
   settings[name] = value;
-  if (name === 'playback' && !value) stopPlayback();
+  if (name === 'playback' && !value) {
+    if (recording.entry) {
+      $('playback-source').value = 'midi';
+      selectRecording('midi');
+    } else stopPlayback();
+  }
+  if (name === 'playback') showRecordingChoices();
   try { localStorage.setItem(SETTINGS[name], value ? '1' : '0'); } catch { /* not remembered */ }
   applySettings();
 }
@@ -977,6 +1298,12 @@ function bindUi() {
   $('next').addEventListener('click', () => { stopFollowing(); showPage(state.page + 1); });
   $('play').addEventListener('click', togglePlayback);
   $('stop').addEventListener('click', () => stopPlayback());
+  $('playback-source').addEventListener('change', (e) => selectRecording(e.target.value));
+  $('recording-consent').addEventListener('click', () => {
+    if (!recording.entry) return;
+    recording.consent = true;
+    cueRecording();
+  });
   $('tempo').addEventListener('input', (e) => setGlobalTempo(Number(e.target.value)));
   // Applied on Enter, leaving the box or the spin arrows; out-of-range values are clamped.
   $('tempo-number').addEventListener('change', (e) => {
@@ -988,7 +1315,7 @@ function bindUi() {
   $('mark-notes').addEventListener('change', (e) => changeSetting('markNotes', e.target.checked));
   $('measure-boxes').addEventListener('change', (e) => changeSetting('measureBoxes', e.target.checked));
   document.addEventListener('keydown', (e) => {
-    if (!current() || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input, textarea')) return;
+    if (!current() || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input, textarea, select')) return;
     if (settings.playback && e.code === 'Space' && !e.target.closest('button')) { e.preventDefault(); togglePlayback(); }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       stopFollowing();
@@ -1048,10 +1375,11 @@ async function main() {
   readSettings();
   bindUi();
   applySettings();
+  showRecordingChoices();
   try {
     toolkit = await loadVerovio();
-    toolkit.setOptions({ ...VEROVIO_OPTIONS, expandNever: !playback.repeats });
-    $('player').dataset.repeats = String(playback.repeats);
+    toolkit.setOptions({ ...VEROVIO_OPTIONS, expandNever: !recording.entry && !playback.repeats });
+    $('player').dataset.repeats = String(Boolean(recording.entry) || playback.repeats);
     $('verovio-version').textContent = toolkit.getVersion();
     await applyHash();
   } catch (error) {
