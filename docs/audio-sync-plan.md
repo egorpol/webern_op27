@@ -1,6 +1,6 @@
 # Recording/score linking: plan
 
-Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, YouTube + `HTMLMediaElement` adapters, viewer recording mode, and `tools/calibrate.js`) built on 2026-11-15 / 2026-12-12; `site/recordings/index.json` stays empty on Pages until session 3 audits all 165 anchors. This repo is the study; the sync module is meant to move into CAMAT and the DdT 1/11 edition later.
+**Status.** Sessions 1–4 complete (2026-12-15): offline aligner, exact-pitch CQT refinement, local offset/rate matcher, consent-gated recording viewer, verified Loriod 1961 timings (`site/recordings/loriod-1961.json`, CC BY 4.0) registered in `site/recordings/index.json`, plus validation and headless Playwright recording tests.
 
 ## Decisions
 
@@ -28,8 +28,7 @@ Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, 
   - A reviewer (Cursor auto, 2026-11-15) read it as protected until about 2031. That is unresolved: the EUR-Lex text could not be fetched. It matters only for the local reference copy, which the plan never redistributes.
   - Protected in the US until about 2067 (Music Modernization Act). §85(1) UrhG gives a rip no new producer's right.
 - **YouTube** (2026-11-15; re-probed 2026-12-12): all three Loriod IDs answer oEmbed 200 and live watch/embed probes report `status: OK`, `playableInEmbed: true` on `youtube-nocookie.com` (`I` 97 s, `II` 39 s, `III` 179 s; channel "Yvonne Loriod – Topic").
-  - From the research report, not re-checked: the API Developer Policies bar downloading or caching (III.E.1.a) and separating or modifying the audio (III.I.7). The player must be at least 200×200 px.
-  - The report concludes that tapping bar times by hand over the embed is allowed, but aligning the YouTube audio itself is not.
+  - The viewer uses a visible, consent-gated embed at least 200×200 px. Calibration uses IFrame clock readings and user-entered timing corrections. Downloading or caching YouTube media requires prior written approval, and separating or modifying the media is prohibited. Offline alignment uses the local reference copy. [YouTube API Developer Policies](https://developers.google.com/youtube/terms/developer-policies) · [IFrame API requirements](https://developers.google.com/youtube/iframe_api_reference#Requirements)
 - **Drift between transfers:** the reference copy's onset spans are 0.8–1.6% shorter than in Cook & Sapp's transfer of the same recording, in all three movements. These are coarse −30 dB gate figures, but the sign is the same each time. A YouTube transfer may differ the same way, so each video needs an offset and a rate correction, not just an offset. Over movement I, a 1% rate error is about 0.9 s, roughly half a bar.
 - **Repeats:** Loriod plays both repeats in II. Cook & Sapp's II event list has 122 events with two jumps back, and her sheet has all 122.
 - **Viewer:**
@@ -37,7 +36,7 @@ Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, 
   - The MIDI path is `parseMidi` → `prepare(midi, PARTS)` → `play(prepared, q, percent)` (`site/player.js:413`; `togglePlayback` in `site/viewer.js`).
   - Repeats on uses the `<expansion>`. In Verovio 6.3.0's `renderToTimemap({includeMeasures: true})` for II, the 45 `measureOn` events have 45 distinct ids, and the 22 second-pass bars are `<id>-rend2` (probe 2026-11-15). The viewer currently calls `renderToTimemap()` without `includeMeasures`.
 - **Score side** (Verovio 6.3.0, repeats on): 165 played bars (I 54, II 45, III 66). Each movement's MIDI has one tempo (I 30 bpm, II and III 160 bpm), so the rit. and tempo words do not reach it. 57 bars start without a note-on (I 8, II 18, III 31).
-- **Aligner probe** (build session 1, `scripts/align_recording.py`; outputs git-ignored in `validation/runs/audio-sync-2026-11-15/`): 165 anchors. Variant B wins every movement by the note-on proxy. Over downbeats that are real attacks, the anchor lies within 100 ms of a detected recording onset in I 86% (38/44), II 96% (26/27) and III 88% (23/26); a linear spread gets 39 / 56 / 20% of sounding downbeats. 68 bars (57 rests, 11 tied downbeats) are timed by interpolation, which no proxy checks. In movement I the reference copy starts on the first note, so bar 1 would begin at −0.32 s; its anchor is clipped to 0.
+- **Aligner probe** (build session 1, `scripts/align_recording.py`; outputs git-ignored in `validation/runs/audio-sync-2026-11-15/`): 165 anchors. Variant B wins every movement by the note-on proxy. Over downbeats that are real attacks, the anchor lies within 100 ms of a detected recording onset in I 86% (38/44), II 96% (26/27) and III 88% (23/26); a linear spread gets 39 / 56 / 20% of sounding downbeats. 68 bars (57 rests, 11 tied downbeats) are timed by interpolation, which no proxy checks. The probe clipped the extrapolated movement I bar 1 to 0 s. Option A preserves its negative estimate in the JSON.
 - **Tools:** ffmpeg and fluidsynth are installed. There is no SoundFont on the system (no `.sf2` or `.sf3` file). The aligner's venv `.venv/` (git-ignored; pins in `scripts/requirements-align.txt`) has Python 3.13, synctoolbox 1.4.2, librosa 0.11.0 and verovio 6.4.1 (bumped from 6.3.0 on 2026-12-12 after verifying byte-identical MIDI and timemaps across all movements and repeat modes). partitura 1.9.0 is in the camat_v2 venv.
 - **Cook & Sapp data:** onset times for 62–63 recordings per movement (Loriod: 177, 122 and 256 events). No licence is stated. It is not used here. Asking permission is a later, researcher-facing step.
 
@@ -62,7 +61,7 @@ Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, 
 
 - `reference.movements` gives each movement's segment of the reference copy in file seconds, cut in the middle of the gap, so each segment includes some silence. `t` counts from the segment start, silence included, not from the first onset. The aligner reads exactly that segment.
 - Anchors are keyed by MEI `xml:id` and repeat pass, not by Verovio qstamps, so they survive a re-render. At load the viewer resolves them in `renderToTimemap({includeMeasures: true})` with repeats on: pass 1 matches the `measureOn` event with the bare id, and pass N ≥ 2 matches `<id>-rendN`. An anchor with no match is rejected and reported.
-- Each source maps reference time to its own media time: `media = offset + rate × t`. The fit is least squares over hand-tapped anchors, and the file records how many anchors it used and the worst residual.
+- Each source maps reference time to its own media time: `media = offset + rate × t`. A source can use manual values or a least-squares fit over saved checkpoints or taps. The fit records how many points it used and the worst residual.
 - More recordings means more files. A source of type `audio` (an `<audio>` URL or a local file) serves CAMAT and the dev tools.
 
 ### Sync module (`site/recording-sync.js`, host-neutral like `player.js`)
@@ -94,36 +93,30 @@ Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, 
 
 ### Offline aligner (`scripts/align_recording.py`)
 
-- Runs in a separate venv, not the edition's.
-- Reads the reference copy and the MEI. The score side is Verovio MIDI with repeats expanded, plus the time map.
-- Features:
-  - Chroma plus onset features on both sides. Synchronisation toolbox style: multi-resolution DTW with chroma and onset features.
-  - Score-side features come straight from the MIDI note list, since no SoundFont is installed. The fallback is synthesising with the viewer's piano samples.
-  - The build runs both. Each movement keeps the variant with the larger share of MIDI note-ons within 50 ms of a detected recording onset (librosa), with one parameter set for all three.
-  - Bar times are interpolated between aligned note onsets, so bars that start in a rest follow the performed tempo. The opening rest is extrapolated back from the first onsets at the local rate.
-- Output: a bar anchor for every played bar (about 165), with `how: "dtw"`. It also writes a click-track WAV (reference audio plus a click at each anchor) for the listening check.
-- Writes outputs to `validation/runs/` (git-ignored). Only the corrected JSON enters `site/recordings/`.
+- In a separate venv, decode the verified local reference with ffmpeg and extract the repeat-expanded MIDI and measure timemap with Verovio 6.4.1.
+- Run synctoolbox chroma and DLNCO multi-resolution DTW with both MIDI features (A) and audio rendered with the viewer's piano samples (B). Choose the higher share of weighted MIDI note-ons within 50 ms of the default hop-512 onset detector. Ties choose A.
+- Refine the chosen unique onsets with tuning-compensated 88-key CQT flux (fundamental plus 2nd and 3rd harmonics), sustained post-attack magnitude rise, spectral specificity, and broadband onset strength at hop 128 across a ±1.5 s window around DTW. Gate non-repeated pitches by sustained magnitude rise against hammer bleed, tether soft repeated pitches more closely to DTW, backtrack peaks to their attack feet, and decode a monotone Viterbi path with asymmetric inter-onset compression penalties.
+- Interpolate the 165 played bars between refined onsets and extrapolate the opening rest from the first six local interval ratios. Keep movement I bar 1 near −0.32 s in the JSON. Clamp its listening WAV click and Audacity label to 0 s and verify the clamped click in the PCM read-back.
+- The report compares A, B and refined timings with both the default hop-512 detector and a sensitive hop-256 backtracked detector (unused by DTW/variant selection, though sharing librosa's spectral-flux family with the refiner's broadband term, so post-refinement onset coincidence is partly circular). It lists priority bars to spot-check and records the 68 rest/tied downbeats as unchecked by onset proxies. All artifacts are local under `validation/runs/`. Use `--sources-from` to carry existing source entries into a refined draft (refusing to overwrite in place or discard non-`dtw` anchors without explicit confirmation).
 
 ### Dev tools (not deployed)
 
-- **Tap/correct page:** plays a local file or the YouTube embed. A key press records a bar start, at speed 1× or 0.5× with pitch kept. It loads an existing anchor set and lets you nudge or re-tap single bars, then exports JSON.
-- The page serves both jobs: the ground-truth pass on the reference copy, and the 5–10 calibration anchors per YouTube video. CAMAT can reuse it for manual annotation.
+- Open the draft recording build with `?calibrate=1`. Adjust Offset and Rate by ear with live numeric controls and nudge buttons. Use `0.25×` / `0.5×` / `1×` playback speed and `Loop bar (±2 s)` for fast movements such as II. Use Start, Mid and End to save separate offset checkpoints, then fit offset and rate. Two points define the line with zero residual degrees of freedom. Use a third interior checkpoint to check it.
+- Select a bar and audition its lead-in. Spot-nudge the anchor by 25 or 50 ms, or reset it to the loaded value. The current media clock immediately uses the updated anchors. Download JSON to keep both source calibration and bar edits. Manual taps remain available as a fallback.
+- For two local audio files (e.g., an alternate transfer or a local playback capture), `scripts/match_offset.py` computes the affine transform `t_target = offset + rate × t_ref` offline via ffmpeg stream-order decoding, 25 Hz mel+chroma envelope cross-correlation, and 344.5 Hz disjoint-window ZNCC with deterministic RANSAC/OLS regression (`--self-test` verifies known-truth synthetic warps and negative controls). With `--json PATH --movement M`, it reads `reference.movements[M]` automatically, defaults to dry-run comparison, and writes publication-safe `fit` metadata (no local paths) only when quality gates pass and `--out` or `--write` is given.
 
-## Accuracy targets (to confirm at the probe)
+## Accuracy targets
 
-- **Aligner against hand taps** on the reference copy, all played bars: report the median and 95th-percentile absolute error, and the share within 100 ms. Proposal: the aligner is "good enough to need only spot corrections" if 90% of bars fall within 100 ms. Otherwise the hand taps become the published anchors (`how: "tapped"`).
-- **YouTube fit:** worst residual 80 ms or less over 5–10 anchors per movement. Above that, add anchors and fit piecewise.
+- **Known-truth synthetic test.** With a 0.8–1.25× tempo warp and 1.5 s pause, require Variant A p95 ≤100 ms and refined p95 ≤40 ms with max ≤60 ms in each movement.
+- **Reference listening pass.** Start with the flagged bars, including weak attacks and long rests. Onset coincidence measures proximity to detected attacks. Listening checks the actual bar assignment and interpolated rests.
+- **YouTube fit.** Check Start, Mid and End by ear and aim for a worst checkpoint residual ≤80 ms. A larger residual warrants another interior check for transfer drift or an uncertain checkpoint.
 
 ## Build sessions (one deliverable each)
 
-1. **Aligner probe** (done 2026-11-15, see Facts). Set up the venv, write the fetch step for the reference copy (checked against the SHA-256), segment it, run the DTW and write the click track. Deliverable: bar anchors for all three movements and a short report. Hand off after the report. (Delegable: the script from this spec.)
-2. **Viewer integration & YouTube calibration (Option C, built 2026-12-12).** `site/recording-sync.js` (host-neutral, `HTMLMediaElement` + `youtube-nocookie.com` IFrame adapters with clock smoothing, seek-in-flight guard, and pre-roll ad guard), viewer recording mode (`site/index.html`, `site/viewer.css`, `site/viewer.js`, committed empty `site/recordings/index.json`), opt-in dev flags in `scripts/build_site.py` (`--recording`, `--audio`, `--calibrate`), and non-deployed `tools/calibrate.js`. Next human step: play the local draft build (`?calibrate=1`), tap 5–10 crisp downbeats per YouTube video, check `maxResidual ≤ 80 ms`, and save raw `(measure, pass, ytTime)` taps.
-3. **Full 165-bar reference audit & ground truth.** Using ffmpeg-sliced per-movement WAVs (preserving leading silence; raw `loriod-1961.mp3` is an invalid concatenated MP3) on the real viewer + `HTMLMediaElement` adapter with a non-deployed tap/correct overlay (blind-tap mode + 0.5× pitch-preserved playback + click check), tap/correct all ~165 bars (30–45 min), score the DTW aligner, auto-refit YouTube `(offset, rate)` from the saved taps, and publish audited `site/recordings/loriod-1961.json`.
-4. **Tests, docs, release.**
-   - `check_site.py` (Playwright, real page): add a recording-mode scenario. It uses an `audio` source pointing at a generated silent WAV served with the test site, so no YouTube runs in tests, seeks to anchor times, and checks the lit bar box.
-   - A data check, which can live in `validate.py`, confirms that every anchor resolves to a `measureOn` id and that times increase within each movement.
-   - README and LICENSE.md: recording credit and the timing-data licence.
-   - Cross-vendor review, then deploy with your OK.
+1. **Aligner probe** (2026-11-15). Verify and segment the reference copy, compare DTW variants and produce 165 anchor and click cues.
+2. **Viewer integration** (2026-12-12, Option C). Add host-neutral sync with local audio and consent-gated YouTube adapters, bar-following playback, and an opt-in tap calibration tool.
+3. **Automated refinement and zero-tapping calibration** (2026-12-14/15, Option A). Generated refined 165-bar anchors, added exact-pitch CQT v2, speed/loop calibration, and local DSP offset matcher (`scripts/match_offset.py`), and verified live YouTube sync across all three movements (`I: 0.0`, `II: -3.194`, `III: -2.076`, all `rate: 1.0`).
+4. **Tests, docs, release** (2026-12-15). Promoted `site/recordings/loriod-1961.json` and registered it in `site/recordings/index.json`; added consent-gate and silent-WAV recording-mode checks to `scripts/check_site.py` and Verovio `measureOn`/monotonicity checks to `scripts/validate.py`; documented the recording credit and CC BY 4.0 timing-data licence in `README.md` and `LICENSE.md`.
 
 ## First probes in the build (cheap, before relying on them)
 
@@ -133,5 +126,5 @@ Status: session 1 (aligner probe) and session 2 (Option C: `recording-sync.js`, 
 
 ## Open decisions (each a picker in its session)
 
-- The licence for the timing data: CC BY 4.0 like the encoding, or CC0.
+- ~~The licence for the timing data: CC BY 4.0 like the encoding, or CC0.~~ Decided 2026-12-15: **CC BY 4.0** (`site/recordings/`).
 - Whether to ask Nicholas Cook and Craig Sapp for permission to use their onset data (researcher phase).

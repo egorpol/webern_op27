@@ -251,7 +251,7 @@ export function createYouTubeAdapter({
   container, host = 'https://www.youtube-nocookie.com', apiLoader = loadYouTubeApi, now = () => performance.now(),
 }) {
   const state = stateSignal();
-  let player, playerReady, cancelReady, mount, ready = false, destroyed = false;
+  let player, playerReady, cancelReady, mount, ready = false, destroyed = false, pendingPlaybackRate = null;
   let videoId, requestedId, stalePreviousId, loadToken = 0, transportState = 'idle', pendingSeek = null;
   let lastRawTime = null, lastRawPerfMs = null;
   let tickCount = 0, tickIntervals = [], adEvents = 0, bufferingEvents = 0, lastError = null;
@@ -259,6 +259,14 @@ export function createYouTubeAdapter({
 
   function resetClock() {
     lastRawTime = lastRawPerfMs = null;
+  }
+
+  function applyPendingPlaybackRate() {
+    if (!ready || destroyed || pendingPlaybackRate === null || videoId !== requestedId) return;
+    const rate = pendingPlaybackRate;
+    pendingPlaybackRate = null;
+    player?.setPlaybackRate?.(rate);
+    resetClock();
   }
 
   function publishState() {
@@ -303,7 +311,12 @@ export function createYouTubeAdapter({
             host, width: '100%', height: '100%', videoId,
             playerVars: { playsinline: 1, rel: 0, enablejsapi: 1, ...(origin ? { origin } : {}) },
             events: {
-              onReady: () => { ready = !destroyed; finish(); resolve(); },
+              onReady: () => {
+                ready = !destroyed;
+                applyPendingPlaybackRate();
+                finish();
+                resolve();
+              },
               onStateChange: ({ data }) => {
                 if (destroyed || transportState === 'error') return;
                 const next = YOUTUBE_STATES[data];
@@ -338,7 +351,7 @@ export function createYouTubeAdapter({
   }
 
   function getPlaybackRate() {
-    return player?.getPlaybackRate?.() ?? 1;
+    return pendingPlaybackRate ?? (ready ? (player?.getPlaybackRate?.() ?? 1) : 1);
   }
 
   return {
@@ -350,6 +363,7 @@ export function createYouTubeAdapter({
         const reportedId = player?.getVideoData?.()?.video_id;
         // A second cue can arrive before the first has replaced the video data.
         if (!stalePreviousId || reportedId !== stalePreviousId) stalePreviousId = videoId;
+        pendingPlaybackRate = null;
       }
       requestedId = source.id;
       pendingSeek = null;
@@ -367,6 +381,7 @@ export function createYouTubeAdapter({
           videoId = requestedId;
           player.cueVideoById({ videoId });
         }
+        applyPendingPlaybackRate();
         if (transportState === 'loading') {
           transportState = 'idle';
           state.emit('idle');
@@ -408,7 +423,15 @@ export function createYouTubeAdapter({
       return raw + Math.min(0.35, Math.max(0, time - lastRawPerfMs) / 1000 * getPlaybackRate());
     },
     duration: () => player?.getDuration?.() ?? NaN,
-    setPlaybackRate(rate) { player?.setPlaybackRate(rate); resetClock(); },
+    setPlaybackRate(rate) {
+      if (ready && videoId === requestedId) {
+        pendingPlaybackRate = null;
+        player?.setPlaybackRate?.(rate);
+        resetClock();
+      } else {
+        pendingPlaybackRate = rate;
+      }
+    },
     getPlaybackRate,
     getDiagnostics() {
       if (cachedIntervals !== tickIntervals || cachedIntervals.length !== lastIntervalCount) {
@@ -439,7 +462,7 @@ export function createRecordingSync({
   adapter, onBar, onPosition, onState, onEnd, onError,
   raf = (cb) => requestAnimationFrame(cb), cancelRaf = (id) => cancelAnimationFrame(id),
 }) {
-  let source, resolved, endQ, position, lastAnchor, frame;
+  let source, timemap, resolved, endQ, position, lastAnchor, frame;
   let state = 'idle', running = false, ended = false, destroyed = false, operation = 0;
 
   function update(mediaTime, notifyBar = true) {
@@ -547,9 +570,10 @@ export function createRecordingSync({
   }
 
   return {
-    load({ anchors, timemap, source: nextSource }) {
+    load({ anchors, timemap: nextTimemap, source: nextSource }) {
       checkTransform(nextSource);
-      ({ anchors: resolved, endQ } = resolveAnchors(anchors, timemap));
+      ({ anchors: resolved, endQ } = resolveAnchors(anchors, nextTimemap));
+      timemap = nextTimemap;
       ++operation;
       running = false;
       cancelFrame();
@@ -587,6 +611,12 @@ export function createRecordingSync({
       const time = currentMediaTime();
       return time === null ? null : mapMediaToReference(time, source);
     },
+    setAnchors(nextAnchors, nextTimemap = timemap) {
+      ({ anchors: resolved, endQ } = resolveAnchors(nextAnchors, nextTimemap));
+      timemap = nextTimemap;
+      lastAnchor = null;
+      if (source) sample();
+    },
     setSourceTransform(transform) {
       checkTransform(transform);
       if (!source) throw new Error('Load a recording before setting its transform.');
@@ -594,6 +624,13 @@ export function createRecordingSync({
       Object.assign(source, { offset, rate });
       sample();
     },
+    setPlaybackRate(rate) {
+      if (!Number.isFinite(rate) || rate <= 0) throw new Error('Playback speed must be a finite positive number.');
+      adapter.setPlaybackRate?.(rate);
+    },
+    getPlaybackRate: () => adapter.getPlaybackRate?.() ?? 1,
+    getDuration: () => adapter.duration?.() ?? NaN,
+    getState: () => state,
     getDiagnostics: () => adapter.getDiagnostics(),
     destroy() {
       destroyed = true;

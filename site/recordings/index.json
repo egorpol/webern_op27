@@ -1,1 +1,9 @@
-{"recordings": []}
+{
+  "recordings": [
+    {
+      "id": "loriod-1961",
+      "label": "Yvonne Loriod 1961",
+      "file": "recordings/loriod-1961.json"
+    }
+  ]
+}

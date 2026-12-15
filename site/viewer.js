@@ -49,7 +49,7 @@ const playback = {
 const recording = {
   catalog: null, entries: [], entry: null, json: null, module: null, consent: false,
   selectionToken: 0, cueToken: 0, sync: null, type: null, calibration: null,
-  ready: false, playing: false, cursor: false,
+  ready: false, playing: false, sessionActive: false, cursor: false,
 };
 const models = new Map();
 const pagesReady = fetch('facsimiles/ue1937/pages.json').then((r) => {
@@ -731,7 +731,7 @@ function setPlaybackSourceUi() {
   const isRecording = Boolean(recording.entry);
   const player = $('player');
   player.dataset.source = isRecording ? 'recording' : 'midi';
-  player.dataset.midiRenders = isRecording ? '0' : String(playback.renders);
+  player.dataset.midiRenders = String(playback.renders);
   player.dataset.repeats = String(isRecording || playback.repeats);
   player.setAttribute('aria-label', isRecording ? 'Recording playback' : 'MIDI playback');
   $('tempo').disabled = $('tempo-number').disabled = isRecording;
@@ -775,6 +775,7 @@ function stopRecording(movementSwitch) {
     recording.calibration = null;
   }
   recording.playing = false;
+  recording.sessionActive = false;
   const start = !movementSwitch && playback.start;
   stopFollowing();
   if (recording.ready) recording.sync?.stop(start?.q ?? 0);
@@ -810,6 +811,7 @@ function disposeRecordingTransport() {
 
 function recordingError(error) {
   recording.playing = false;
+  recording.sessionActive = false;
   stopFollowing();
   playerState('error');
   $('recording-status').textContent = error.message;
@@ -827,6 +829,7 @@ async function selectRecording(id) {
   if (!recording.entry) { playerState('idle'); return; }
   $('recording-stage').hidden = true;
   $('recording-credit').textContent = '';
+  $('recording-privacy').hidden = true;
   $('recording-status').textContent = 'Loading recording timings…';
   playerState('loading');
   try {
@@ -859,8 +862,18 @@ const RECORDING_STATUS = {
 function recordingTransportState(next) {
   if (!recording.ready || next === 'error' || next === 'loading') return;
   if (next === 'paused' && playback.state === 'idle') return;
-  if (next === 'playing') recording.playing = true;
-  else if (['idle', 'paused', 'ended'].includes(next)) recording.playing = false;
+  if (next === 'playing') {
+    recording.playing = true;
+    if (!recording.sessionActive) {
+      recording.sessionActive = true;
+      playback.follow = true;
+      $('player').dataset.follow = 'true';
+      preRenderNextPage();
+    }
+  } else if (['idle', 'paused', 'ended'].includes(next)) {
+    recording.playing = false;
+    recording.sessionActive = false;
+  }
   if (RECORDING_STATUS[next]) $('recording-status').textContent = RECORDING_STATUS[next];
   playerState(next);
 }
@@ -895,14 +908,35 @@ async function mountRecordingCalibration(token, model, anchors) {
       movement: model.key, anchors, fitFn: recording.module.fitAffineSource,
       getMeasureNumber: (id) => model.measures.get(id)?.n,
       getCurrentMediaTime: () => recording.ready ? recording.sync.currentMediaTime() : null,
+      getDuration: () => recording.ready ? recording.sync.getDuration() : NaN,
+      getPlaybackState: () => recording.ready ? recording.sync.getState() : 'idle',
+      resumePlayback: () => recording.ready ? recording.sync.resume() : undefined,
+      getPlaybackRate: () => recording.ready ? recording.sync.getPlaybackRate() : 1,
+      setPlaybackRate(rate) {
+        if (!recording.ready) throw new Error('Load the player to change speed.');
+        recording.sync.setPlaybackRate(rate);
+      },
       getDiagnostics: () => recording.sync?.getDiagnostics(),
-      seekToMediaTime: (time) => recording.sync.seekToMediaTime(time),
+      seekToMediaTime(time) {
+        if (!recording.ready) throw new Error('Load the player to seek.');
+        return recording.sync.seekToMediaTime(time);
+      },
+      seekToRefTime(refTime) {
+        if (!recording.ready) throw new Error('Load the player to seek.');
+        const time = recording.module.mapReferenceToMedia(refTime, recordingSource());
+        return recording.sync.seekToMediaTime(Math.max(0, time));
+      },
       getRecording: () => recording.json,
       filename: recording.entry.file.split('/').at(-1),
       applyCalibration(calibration) {
-        if (!recording.ready) throw new Error('Load the player before applying calibration.');
-        recording.sync.setSourceTransform(calibration);
-        recording.json = applyCalibrationToRecording(recording.json, model.key, calibration);
+        const next = applyCalibrationToRecording(recording.json, model.key, calibration);
+        if (recording.ready) recording.sync.setSourceTransform(calibration);
+        recording.json = next;
+      },
+      applyAnchors(nextAnchors) {
+        if (recording.ready) recording.sync.setAnchors(nextAnchors);
+        else recording.module.resolveAnchors(nextAnchors, cacheMeasureTimemap(model));
+        recording.json.movements[model.key].anchors = nextAnchors;
       },
     });
     recording.calibration.pin(state.pinned);
@@ -923,12 +957,14 @@ async function cueRecording() {
   $('calibration-host').replaceChildren();
   recording.ready = false;
   recording.playing = false;
+  recording.sessionActive = false;
   if (recording.type !== source?.type) disposeRecordingTransport();
   stage.hidden = !youtube && !audio;
   stage.dataset.type = source?.type ?? '';
   $('recording-consent-box').hidden = !youtube || recording.consent;
   $('recording-yt').hidden = !youtube || !recording.consent;
   $('recording-audio').hidden = !audio;
+  $('recording-privacy').hidden = !youtube;
   const { performer, year, label } = recording.json.recording ?? {};
   const credit = [performer, year, label].filter(Boolean).join(' · ') || recording.entry.label;
   $('recording-credit').textContent = youtube ? `${credit} · via YouTube` : credit;
@@ -944,8 +980,12 @@ async function cueRecording() {
     $('recording-status').textContent = 'Loading recording…';
     playerState('loading');
     if (!recording.sync) createRecordingTransport(source);
-    await recording.sync.load({ movement: model.key, anchors: data.anchors, timemap, source });
+    const anchors = data.anchors;
+    await recording.sync.load({ movement: model.key, anchors, timemap, source });
     if (token !== recording.cueToken) return;
+    const latest = recording.json.movements[model.key];
+    if (latest.anchors !== anchors) recording.sync.setAnchors(latest.anchors);
+    if (latest.sources[0] !== source) recording.sync.setSourceTransform(latest.sources[0]);
     recording.ready = true;
     recordingTransportState('idle');
     return true;
@@ -976,6 +1016,7 @@ async function toggleRecording() {
   $('player').dataset.follow = 'true';
   const resume = playback.state === 'paused' && !newPin;
   recording.playing = true;
+  recording.sessionActive = true;
   playerState('buffering');
   try {
     if (resume) recording.sync.resume();

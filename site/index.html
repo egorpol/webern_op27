@@ -48,7 +48,7 @@
   <section id="recording-panel" class="recording-panel" hidden aria-label="Recording player">
     <div id="recording-stage" hidden>
       <div id="recording-consent-box" hidden>
-        <p>Loading the embedded player connects your browser to YouTube and shares your IP address with Google.</p>
+        <p>Loading the embedded player connects your browser to YouTube (<code>youtube-nocookie.com</code>), shares your IP address and playback interactions with Google, and uses the YouTube IFrame Player API subject to the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a> and <a href="https://policies.google.com/privacy">Google Privacy Policy</a>. This site sets no cookies and stores only your display preferences in local browser storage.</p>
         <button type="button" id="recording-consent" class="button">Load YouTube player</button>
       </div>
       <div id="recording-yt" hidden></div>
@@ -57,6 +57,7 @@
     <div id="recording-meta">
       <p id="recording-credit"></p>
       <p id="recording-status" role="status"></p>
+      <p id="recording-privacy" hidden>Embedded playback uses the YouTube IFrame Player API (<a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a> · <a href="https://policies.google.com/privacy">Google Privacy Policy</a>); this site sets no cookies and keeps display preferences in local browser storage only.</p>
       <div id="calibration-host"></div>
     </div>
   </section>
@@ -92,7 +93,7 @@
   </main>
 
   <footer>
-    <p>Encoding: CC BY 4.0. Viewer: MIT. Rendered in your browser with <a href="https://www.verovio.org/">Verovio</a> <span id="verovio-version"></span>; your PDF with <a href="https://mozilla.github.io/pdf.js/">pdf.js</a> 6.3.289. Page images: <a href="https://github.com/egorpol/webern_op27-facsimile">webern_op27-facsimile</a>. Playback with <a href="https://github.com/Tonejs/Tone.js">Tone.js</a>, <a href="https://github.com/Tonejs/Midi">@tonejs/midi</a> and <a href="https://github.com/danigb/smplr">smplr</a> (MIT); piano sound: FluidR3_GM by Frank Wen (<a href="https://github.com/musescore/MuseScore/blob/main/share/sound/FluidR3Mono_License.md">MIT</a>), rendered as <a href="https://github.com/gleitz/midi-js-soundfonts">midi-js-soundfonts</a> by Benjamin Gleitzman (<a href="https://creativecommons.org/licenses/by/3.0/us/">CC BY 3.0</a>), loaded from jsDelivr when you press Play. Links: <code>#III/42</code> opens movement III at bar 42; arrow keys turn pages; Space plays and pauses while Playback is on.</p>
+    <p>Encoding and recording timings: CC BY 4.0. Viewer: MIT. Rendered in your browser with <a href="https://www.verovio.org/">Verovio</a> <span id="verovio-version"></span>; your PDF with <a href="https://mozilla.github.io/pdf.js/">pdf.js</a> 6.3.289. Page images: <a href="https://github.com/egorpol/webern_op27-facsimile">webern_op27-facsimile</a>. Playback with <a href="https://github.com/Tonejs/Tone.js">Tone.js</a>, <a href="https://github.com/Tonejs/Midi">@tonejs/midi</a> and <a href="https://github.com/danigb/smplr">smplr</a> (MIT); piano sound: FluidR3_GM by Frank Wen (<a href="https://github.com/musescore/MuseScore/blob/main/share/sound/FluidR3Mono_License.md">MIT</a>), rendered as <a href="https://github.com/gleitz/midi-js-soundfonts">midi-js-soundfonts</a> by Benjamin Gleitzman (<a href="https://creativecommons.org/licenses/by/3.0/us/">CC BY 3.0</a>), loaded from jsDelivr when you press Play. Recording playback loads the YouTube IFrame Player API on consent (<a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a> · <a href="https://policies.google.com/privacy">Google Privacy Policy</a>). Links: <code>#III/42</code> opens movement III at bar 42; arrow keys turn pages; Space plays and pauses while Playback is on.</p>
   </footer>
 </body>
 </html>

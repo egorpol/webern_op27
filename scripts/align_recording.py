@@ -49,6 +49,7 @@ import mido
 import numpy as np
 import pandas as pd
 from scipy.interpolate import interp1d
+from scipy.signal import find_peaks
 import soundfile as sf
 import verovio
 from synctoolbox.dtw.mrmsdtw import sync_via_mrmsdtw
@@ -60,7 +61,6 @@ from synctoolbox.feature.pitch_onset import audio_to_pitch_onset_features
 
 MOVEMENTS = ("I", "II", "III")
 COUNTS = {"I": 54, "II": 45, "III": 66}
-BASELINE = {"I": 0.39, "II": 0.56, "III": 0.20}
 REFERENCE_SHA256 = "30a5873008c3af53cd2fb2ec8c45c4e4eebbefc782aa1841e57492cc4ff9a1e8"
 SAMPLE_SRI = "Oe49rvfDnHMSSNlo8V6a4XyotASwNvpbHFgo0IOcyk8OFIXv8byikUYK2I3ONEfa"
 SR = 22050
@@ -74,7 +74,21 @@ PARAMETERS = {"feature_rate_hz": RATE, "chroma_log_gamma": 100,
               "pitch_peak_coincidence_s": 0.03,
               "long_interval_factor": 2.0, "attack_support_s": 0.06,
               "silence_db": -30, "silence_min_s": 1.5,
-              "librosa_onset_hop": 512, "opening_rate_intervals": 6}
+              "librosa_onset_hop": 512, "opening_rate_intervals": 6,
+              "refinement_hop": 128, "micro_snap_s": 0.075, "refinement_search_s": 1.5,
+              "pitch_support_threshold": 0.25,
+              "attack_foot_fraction": 0.15, "attack_foot_frames": 5,
+              "dmag_after_frames": 10, "dmag_before_frames": 8,
+              "harmonic2_flux_weight": 0.45, "harmonic3_flux_weight": 0.20,
+              "harmonic2_dmag_weight": 0.35,
+              "sustain_gate_floor": 0.12, "sustain_gate_scale": 0.35,
+              "repeated_pitch_window_s": 0.50, "max_candidates_per_onset": 45,
+              "primary_dtw_distance_weight": 0.55,
+              "departure_cost_per_s": 0.55, "repeated_departure_cost_per_s": 1.6,
+              "tempo_jump_cost": 0.45, "compression_penalty": 0.90,
+              "compression_slack": 0.35,
+              "sensitive_onset_hop": 256, "sensitive_onset_delta": 0.02,
+              "sensitive_onset_wait": 4}
 
 
 def sha256(path: Path) -> str:
@@ -209,7 +223,8 @@ def make_features(score=None, audio=None) -> dict:
         detected = score["onsets"]
     else:
         tuning = int(round(100 * librosa.estimate_tuning(y=audio, sr=SR)))
-        detected = librosa.onset.onset_detect(y=audio, sr=SR, hop_length=512, units="time")
+        detected = librosa.onset.onset_detect(y=audio, sr=SR,
+                                             hop_length=PARAMETERS["librosa_onset_hop"], units="time")
         with contextlib.redirect_stdout(io.StringIO()):
             pitch = audio_to_pitch_features(audio, Fs=SR, feature_rate=RATE, tuning_offset=tuning)
             peaks = audio_to_pitch_onset_features(audio, Fs=SR, tuning_offset=tuning)
@@ -322,6 +337,11 @@ def align(score: dict, source: dict, target: dict) -> dict:
     note_repairs = abs(mapped - raw_mapped) > 0.0001
     mapped, refinement_repairs = refine_attacks(score, mapped, target)
     note_repairs |= refinement_repairs
+    return {**interpolate_bars(score, mapped), "note_times": mapped, "note_repairs": note_repairs}
+
+
+def interpolate_bars(score: dict, mapped: np.ndarray) -> dict:
+    onset_times = score["onsets"]
     bar_times = np.array([bar["score_t"] for bar in score["bars"]])
     interpolation = interp1d(onset_times, mapped, fill_value="extrapolate")
     bars = interpolation(bar_times)
@@ -332,23 +352,206 @@ def align(score: dict, source: dict, target: dict) -> dict:
     bars[before] = mapped[0] + (bar_times[before] - onset_times[0]) * slope
     original = bars.copy()
     bars = monotone(bars)
-    return {"bars": bars, "note_times": mapped, "note_repairs": note_repairs,
-            "unclipped_opening_t": float(bars[0]),
+    return {"bars": bars, "unclipped_opening_t": float(bars[0]),
             "bar_repairs": abs(original - bars) > 0.0001,
             "end": float(interpolation(score["end"])), "opening_rate": float(slope)}
+
+
+def positive_percentile_normalize(values: np.ndarray) -> np.ndarray:
+    positive = values[values > 0]
+    return values / np.percentile(positive, 95) if positive.size else values
+
+
+def refine_onsets(score: dict, audio: np.ndarray, primary: dict, secondary: dict,
+                  tuning_cents: int) -> dict:
+    """Find a monotone sequence of supported exact-pitch attack feet via 88-key CQT Viterbi DP."""
+    hop = PARAMETERS["refinement_hop"]
+    frame_s = hop / SR
+    cqt = librosa.cqt(audio, sr=SR, hop_length=hop, fmin=librosa.midi_to_hz(21),
+                      n_bins=88, bins_per_octave=12, tuning=tuning_cents / 100)
+    magnitude = np.log1p(100 * abs(cqt))
+    flux = np.maximum(0.0, np.diff(magnitude, axis=1, prepend=magnitude[:, :1]))
+    dC_norm = positive_percentile_normalize(np.array([
+        np.convolve(key, [0.25, 0.5, 0.25], mode="same") for key in flux]))
+    # Sustained magnitude rise distinguishes true piano attacks from brief hammer bleed.
+    n_mag = magnitude.shape[1]
+    csum = np.concatenate([np.zeros((88, 1)), np.cumsum(magnitude, axis=1)], axis=1)
+    idx = np.arange(n_mag)
+    a0 = np.clip(idx + 1, 0, n_mag)
+    a1 = np.clip(idx + 1 + PARAMETERS["dmag_after_frames"], 1, n_mag)
+    b0 = np.clip(idx - PARAMETERS["dmag_before_frames"], 0, max(1, n_mag - 1))
+    b1 = np.clip(idx - 1, 1, n_mag)
+    mean_after = (csum[:, a1] - csum[:, a0]) / np.maximum(1, a1 - a0)
+    mean_before = (csum[:, b1] - csum[:, b0]) / np.maximum(1, b1 - b0)
+    dMag_norm = positive_percentile_normalize(np.maximum(0.0, mean_after - mean_before))
+    bg_flux = np.percentile(dC_norm, 80, axis=0)
+    oenv = positive_percentile_normalize(librosa.onset.onset_strength(y=audio, sr=SR, hop_length=hop))
+    n_frames = min(dC_norm.shape[1], len(oenv))
+    dC_norm = dC_norm[:, :n_frames]
+    dMag_norm = dMag_norm[:, :n_frames]
+    bg_flux = bg_flux[:n_frames]
+    frame_times = np.arange(n_frames) * frame_s
+    b_curve = 0.45 + 0.55 * np.minimum(oenv[:n_frames], 2.0)
+
+    dtw, alternate = primary["note_times"], secondary["note_times"]
+    score_onsets = score["onsets"]
+    med_rate = float(np.median(np.diff(dtw) / np.diff(score_onsets))) if len(dtw) > 1 else 1.0
+    micro = PARAMETERS["micro_snap_s"]
+    search_s = PARAMETERS["refinement_search_s"]
+    h2_f = PARAMETERS["harmonic2_flux_weight"]
+    h3_f = PARAMETERS["harmonic3_flux_weight"]
+    h2_m = PARAMETERS["harmonic2_dmag_weight"]
+    gate_floor = PARAMETERS["sustain_gate_floor"]
+    gate_scale = PARAMETERS["sustain_gate_scale"]
+    max_cands = PARAMETERS["max_candidates_per_onset"]
+    dtw_weight = PARAMETERS["primary_dtw_distance_weight"]
+
+    local_support, selected_support, selected_dmag = [], [], []
+    candidates, parents = [], []
+    prev_pitches = None
+    for i, (_, pitches) in enumerate(score["notes"].groupby("start", sort=True)["pitch"]):
+        pitch_vals = np.unique(pitches.to_numpy()).astype(int)
+        keys = pitch_vals - 21
+        keys = keys[(keys >= 0) & (keys < 88)]
+        if not len(keys):
+            keys = np.array([0])
+        p_flux = np.zeros(n_frames)
+        p_dmag = np.zeros(n_frames)
+        for k in keys:
+            cf = dC_norm[k].copy()
+            cm = dMag_norm[k].copy()
+            # Require expected fundamental support before harmonics can reinforce a frame.
+            f_gate = np.clip(cf / PARAMETERS["pitch_support_threshold"], 0.0, 1.0)
+            m_gate = np.clip(cm / PARAMETERS["pitch_support_threshold"], 0.0, 1.0)
+            wf, wm = 1.0, 1.0
+            if k + 12 < 88:
+                cf += h2_f * f_gate * dC_norm[k + 12]
+                cm += h2_m * m_gate * dMag_norm[k + 12]
+                wf += h2_f
+                wm += h2_m
+            if k + 19 < 88:
+                cf += h3_f * f_gate * dC_norm[k + 19]
+                wf += h3_f
+            p_flux += cf / wf
+            p_dmag += cm / wm
+        p_flux /= len(keys)
+        p_dmag /= len(keys)
+
+        repeated = (
+            prev_pitches is not None
+            and set(pitch_vals).issubset(prev_pitches)
+            and (score_onsets[i] - score_onsets[i - 1]) < PARAMETERS["repeated_pitch_window_s"]
+        )
+        prev_pitches = set(pitch_vals)
+        spec = p_flux / (0.35 + bg_flux)
+        if repeated:
+            evidence = (0.60 * p_flux + 0.25 * spec + 0.15 * p_dmag) * b_curve
+        else:
+            sustain_gate = np.clip(p_dmag / gate_scale, gate_floor, 1.0)
+            evidence = (0.40 * p_flux + 0.40 * p_dmag + 0.20 * spec) * sustain_gate * b_curve
+
+        local = abs(frame_times - dtw[i]) <= micro
+        local_support.append(float(np.max(p_flux[local], initial=0.0)))
+
+        win_lo = min(dtw[i], alternate[i]) - search_s
+        win_hi = max(dtw[i], alternate[i]) + search_s
+        win_idx = np.flatnonzero((frame_times >= win_lo) & (frame_times <= win_hi))
+        peaks = win_idx[find_peaks(evidence[win_idx], distance=3)[0]] if len(win_idx) >= 3 else np.array([], dtype=int)
+        if len(peaks) > max_cands:
+            top = np.argpartition(-evidence[peaks], max_cands)[:max_cands]
+            peaks = np.sort(peaks[top])
+
+        f_dtw = int(np.clip(round(dtw[i] / frame_s), 0, n_frames - 1))
+        dtw_prior = 0.55 if repeated else 0.35
+        points = {float(dtw[i]): (dtw_prior * float(evidence[f_dtw]) + (0.20 if repeated else 0.0),
+                                  float(p_flux[f_dtw]), float(p_dmag[f_dtw]))}
+        for peak in peaks:
+            foot = int(peak)
+            cutoff = PARAMETERS["attack_foot_fraction"] * p_flux[peak]
+            for _ in range(PARAMETERS["attack_foot_frames"]):
+                if foot == 0 or p_flux[foot] <= cutoff or p_flux[foot - 1] > p_flux[foot]:
+                    break
+                foot -= 1
+            t = float(frame_times[foot])
+            val = float(evidence[peak])
+            if t not in points or val > points[t][0]:
+                points[t] = (val, float(p_flux[peak]), float(p_dmag[peak]))
+
+        times = np.array(sorted(points))
+        vals = np.array([points[t] for t in times])
+        strength, pitch_support, mag_rise = vals[:, 0], vals[:, 1], vals[:, 2]
+        selected_support.append(pitch_support)
+        selected_dmag.append(mag_rise)
+        candidates.append(times)
+
+        departure = abs(times - dtw[i])
+        blend = dtw_weight * departure + (1 - dtw_weight) * abs(times - alternate[i])
+        departure = np.minimum(departure, blend)
+        dep_cost = PARAMETERS["repeated_departure_cost_per_s"] if repeated else PARAMETERS["departure_cost_per_s"]
+        reward = np.log1p(4.0 * strength) - dep_cost * departure
+        if i == 0:
+            best = reward
+            continue
+
+        dt_score = score_onsets[i] - score_onsets[i - 1]
+        dt_expected = dt_score * med_rate
+        dt_dtw = max(dtw[i] - dtw[i - 1], frame_s)
+        dt_ref = 0.5 * dt_expected + 0.5 * dt_dtw
+        interval = times[:, None] - candidates[i - 1][None, :]
+        min_gap = frame_s if dt_score < 0.05 else min(0.030, 0.35 * dt_expected)
+        reachable = np.isfinite(best)[None, :]
+        valid = (interval >= min_gap) & reachable
+        # Relax min_gap per candidate if strict gap would make a state unreachable.
+        missing_row = ~np.any(valid, axis=1)
+        if np.any(missing_row):
+            valid[missing_row] = (interval[missing_row] > 0) & reachable
+        if not np.any(valid):
+            valid = np.broadcast_to(reachable, interval.shape).copy()
+        ratio = np.maximum(interval, frame_s) / max(dt_ref, frame_s)
+        log_r = np.log(ratio)
+        tempo_cost = (PARAMETERS["tempo_jump_cost"] * abs(log_r)
+                      + PARAMETERS["compression_penalty"]
+                      * np.maximum(0.0, -log_r - PARAMETERS["compression_slack"]) ** 2)
+        transitions = np.where(valid, best[None, :] - tempo_cost, -np.inf)
+        parent = np.argmax(transitions, axis=1)
+        parents.append(parent)
+        best = reward + transitions[np.arange(len(times)), parent]
+
+    choice = int(np.argmax(best))
+    mapped = np.empty_like(dtw)
+    support = np.empty_like(dtw)
+    dmag = np.empty_like(dtw)
+    for i in range(len(dtw) - 1, -1, -1):
+        mapped[i] = candidates[i][choice]
+        support[i] = selected_support[i][choice]
+        dmag[i] = selected_dmag[i][choice]
+        if i:
+            choice = parents[i - 1][choice]
+    mapped = monotone(mapped)
+    wide_search = [bool(abs(m - d) > micro) for m, d in zip(mapped, dtw)]
+    return {**interpolate_bars(score, mapped), "note_times": mapped, "pitch_support": support,
+            "magnitude_rise": dmag, "local_pitch_support": local_support, "wide_search": wide_search}
 
 
 def onset_proxy(score: dict, alignment: dict, detected: np.ndarray) -> dict:
     # Count every MIDI note, so chords retain the specified note-on weighting.
     note_times = np.interp(score["notes"].start.to_numpy(), score["onsets"], alignment["note_times"])
     distances = nearest_distance(note_times, detected)
-    sounds = np.array([bar["downbeat_sounds"] for bar in score["bars"]])
-    downbeats = nearest_distance(alignment["bars"][sounds], detected)
-    return {"notes": len(distances), "note_within_50ms": float(np.mean(distances <= 0.05)),
+    attacks = np.array([bar["downbeat_attack"] for bar in score["bars"]])
+    downbeats = nearest_distance(alignment["bars"][attacks], detected)
+    return {"notes": len(distances),
+            "note_within_50ms": float(np.mean(distances <= PARAMETERS["proxy_radius_s"])),
             "note_median_ms": float(np.median(distances) * 1000),
-            "sounding_bars": int(sum(sounds)),
+            "attack_bars": int(sum(attacks)),
             "downbeat_within_100ms": float(np.mean(downbeats <= 0.1)),
             "downbeat_median_ms": float(np.median(downbeats) * 1000)}
+
+
+def compare_variants(score: dict, source: dict, target: dict) -> tuple[dict, dict, str]:
+    variants = {v: align(score, source[v], target) for v in ("A", "B")}
+    proxies = {v: onset_proxy(score, a, target["detected_onsets"]) for v, a in variants.items()}
+    chosen = max(variants, key=lambda v: proxies[v]["note_within_50ms"])
+    return variants, proxies, chosen
 
 
 def fingerprint(scores: dict, samples_path: Path, tools: dict) -> str:
@@ -378,19 +581,23 @@ def self_test(scores: dict, samples: dict, source_features: dict, key: str) -> d
         audio = render(score, samples, warp)
         target = make_features(audio=audio)
         truth = warp(np.array([b["score_t"] for b in score["bars"]]))
-        variants = {}
-        for variant in ("A", "B"):
-            aligned = align(score, source_features[movement][variant], target)
+        alignments, _, chosen = compare_variants(score, source_features[movement], target)
+        refined = refine_onsets(score, audio, alignments[chosen],
+                                alignments["B" if chosen == "A" else "A"], target["tuning_cents"])
+        metrics = {}
+        for variant, aligned in {**alignments, "refined": refined}.items():
             errors = abs(aligned["bars"] - truth) * 1000
-            variants[variant] = {"median_ms": float(np.median(errors)),
-                                 "p95_ms": float(np.percentile(errors, 95)),
-                                 "max_ms": float(np.max(errors)),
-                                 "bar_errors_ms": errors.tolist()}
+            metrics[variant] = {"median_ms": float(np.median(errors)),
+                                "p95_ms": float(np.percentile(errors, 95)),
+                                "max_ms": float(np.max(errors)),
+                                "bar_errors_ms": errors.tolist()}
             log(f"Self-test {movement} {variant}: median {np.median(errors):.1f}, "
                 f"p95 {np.percentile(errors, 95):.1f}, max {max(errors):.1f} ms")
-        results[movement] = {"variants": variants, "pause_bar": pause_bar["label"],
+        results[movement] = {"refined": metrics.pop("refined"), "variants": metrics,
+                             "chosen_variant": chosen, "pause_bar": pause_bar["label"],
                              "pause_score_t": pause_at, "seconds": time.perf_counter() - phase}
-    passed = all(r["variants"]["A"]["p95_ms"] <= 100 for r in results.values())
+    passed = all(r["variants"]["A"]["p95_ms"] <= 100 and r["refined"]["p95_ms"] <= 40
+                 and r["refined"]["max_ms"] <= 60 for r in results.values())
     result = {"fingerprint": key, "passed": passed, "movements": results,
               "seconds": time.perf_counter() - started,
               "optimistic": "Same piano samples on both sides; this is not real-recording accuracy."}
@@ -426,14 +633,41 @@ def decode_reference(path: Path) -> tuple[np.ndarray, list, list]:
     return audio, bounds, gaps
 
 
-def diagnostics(score: dict, variants: dict, proxies: dict, chosen: str,
-                detected: np.ndarray, segment_duration: float) -> dict:
+def sensitive_onsets(audio: np.ndarray) -> np.ndarray:
+    hop = PARAMETERS["sensitive_onset_hop"]
+    envelope = librosa.onset.onset_strength(y=audio, sr=SR, hop_length=hop)
+    return librosa.onset.onset_detect(onset_envelope=envelope, sr=SR, hop_length=hop, units="time",
+                                      delta=PARAMETERS["sensitive_onset_delta"],
+                                      wait=PARAMETERS["sensitive_onset_wait"], backtrack=True)
+
+
+def proxy_summary(distances: np.ndarray) -> dict:
+    return {"count": len(distances), "within_50ms": int(sum(distances <= 0.05)),
+            "within_100ms": int(sum(distances <= 0.1)),
+            "median_ms": float(np.median(distances) * 1000),
+            "p95_ms": float(np.percentile(distances, 95) * 1000),
+            "max_ms": float(np.max(distances) * 1000)}
+
+
+def diagnostics(score: dict, variants: dict, proxies: dict, chosen: str, refined: dict,
+                detectors: dict, segment_duration: float) -> dict:
+    alignments = {**variants, "refined": refined}
     score_times = np.array([b["score_t"] for b in score["bars"]] + [score["end"]])
-    ratios = {}
-    for variant, alignment in variants.items():
-        ratios[variant] = np.diff(np.append(alignment["bars"], alignment["end"])) / np.diff(score_times)
+    ratios = {v: np.diff(np.r_[a["bars"], a["end"]]) / np.diff(score_times) for v, a in alignments.items()}
     medians = {v: float(np.median(r)) for v, r in ratios.items()}
-    distances = {v: nearest_distance(a["bars"], detected) for v, a in variants.items()}
+    attacks = np.array([b["downbeat_attack"] for b in score["bars"]])
+    distances, onset_proxies = {}, {}
+    for detector, detected in detectors.items():
+        distances[detector], onset_proxies[detector] = {}, {}
+        for variant, alignment in alignments.items():
+            downbeats = np.full(len(attacks), np.nan)
+            downbeats[attacks] = nearest_distance(alignment["bars"][attacks].round(3), detected)
+            distances[detector][variant] = downbeats
+            onset_proxies[detector][variant] = {
+                "unique_onsets": proxy_summary(nearest_distance(alignment["note_times"], detected)),
+                "attack_downbeats": proxy_summary(downbeats[attacks]),
+            }
+    default = distances["default512"]
     rows = []
     for i, bar in enumerate(score["bars"]):
         flags = []
@@ -448,39 +682,70 @@ def diagnostics(score: dict, variants: dict, proxies: dict, chosen: str,
                 flags.append(f"note_mapping_monotonicity_repair_{variant}")
         if abs(variants["A"]["bars"][i] - variants["B"]["bars"][i]) > 0.1:
             flags.append("AB_disagreement_over_100ms")
-        if bar["downbeat_sounds"] and distances[chosen][i] > 0.1:
-            flags.append("sounding_downbeat_far_from_onset")
+        if bar["downbeat_attack"] and default[chosen][i] > 0.1:
+            flags.append("chosen_dtw_attack_far_from_onset")
+        if bar["downbeat_attack"] and distances["sensitive256_backtracked"]["refined"][i] > 0.1:
+            flags.append("attack_downbeat_far_from_onset")
         if bar["downbeat_sounds"] and not bar["downbeat_attack"]:
             flags.append("tied_continuation_without_midi_attack")
-        if i == 0 and variants[chosen]["unclipped_opening_t"] < 0:
-            flags.append("opening_downbeat_precedes_reference_clipped_to_zero")
-        t = float(variants[chosen]["bars"][i])
-        if not 0 <= t < segment_duration:
-            flags.append("outside_segment")
+        t = float(refined["bars"][i])
+        if i == 0 and t < 0:
+            flags.append("opening_downbeat_precedes_reference")
+        elif not 0 <= round(t, 3) < segment_duration:
+            raise ValueError(f"Bar {bar['measure']} pass {bar['pass']} is outside segment")
+        movement_ms = (t - variants[chosen]["bars"][i]) * 1000
+        if abs(movement_ms) > 50 + 1e-9:
+            flags.append("onset_refinement_over_50ms")
+        if refined["bar_repairs"][i]:
+            flags.append("monotonicity_repair_refined")
+        onsets = score["onsets"]
+        pitch_support, rest_span = None, None
+        if bar["downbeat_attack"]:
+            onset = int(np.argmin(abs(onsets - bar["score_t"])))
+            pitch_support = float(refined["pitch_support"][onset])
+            if pitch_support < PARAMETERS["pitch_support_threshold"]:
+                flags.append("low_attack_support")
+        else:
+            next_onset = np.searchsorted(onsets, bar["score_t"])
+            if 0 < next_onset < len(onsets):
+                rest_span = float(refined["note_times"][next_onset] - refined["note_times"][next_onset - 1])
+                if rest_span > 2:
+                    flags.append("long_rest_interpolation_over_2s")
         rows.append({**bar, "t": round(t, 3), "chosen_variant": chosen,
                      "variants": {v: {"t": round(float(variants[v]["bars"][i]), 3),
-                                        "nearest_onset_distance_s": round(float(distances[v][i]), 4),
+                                        "nearest_onset_distance_s": round(float(default[v][i]), 4) if attacks[i] else None,
                                         "duration_ratio": round(float(ratios[v][i]), 4)} for v in ("A", "B")},
-                     "nearest_onset_distance_s": round(float(distances[chosen][i]), 4),
-                     "duration_ratio": round(float(ratios[chosen][i]), 4), "flags": flags})
-    return {"chosen_variant": chosen, "proxies": proxies, "median_duration_ratio": medians,
-            "opening_rate": {v: a["opening_rate"] for v, a in variants.items()},
-            "unclipped_opening_t": {v: a["unclipped_opening_t"] for v, a in variants.items()},
+                     "nearest_onset_distance_s": round(float(default["refined"][i]), 4) if attacks[i] else None,
+                     "sensitive_onset_distance_s": round(float(distances["sensitive256_backtracked"]["refined"][i]), 4) if attacks[i] else None,
+                     "refinement_delta_ms": round(float(movement_ms), 1),
+                     "pitch_flux_support": pitch_support, "rest_interpolation_span_s": rest_span,
+                     "duration_ratio": round(float(ratios["refined"][i]), 4), "flags": flags})
+    return {"chosen_variant": chosen, "proxies": proxies, "onset_proxies": onset_proxies,
+            "unchecked_rest_or_tied_bars": int(sum(~attacks)), "median_duration_ratio": medians,
+            "opening_rate": {v: a["opening_rate"] for v, a in alignments.items()},
+            "unclipped_opening_t": {v: a["unclipped_opening_t"] for v, a in alignments.items()},
             "onset_correspondences": [{"score_t": float(t),
                                         "notes": int(sum(abs(score["notes"].start - t) < 0.00001)),
                                         "A": float(variants["A"]["note_times"][i]),
                                         "B": float(variants["B"]["note_times"][i]),
+                                        "refined": float(refined["note_times"][i]),
+                                        "pitch_flux_support": float(refined["pitch_support"][i]),
+                                        "pitch_magnitude_rise": float(refined["magnitude_rise"][i]),
+                                        "dtw_local_pitch_flux_support": refined["local_pitch_support"][i],
+                                        "wide_search": refined["wide_search"][i],
                                         "monotonicity_repair_A": bool(variants["A"]["note_repairs"][i]),
                                         "monotonicity_repair_B": bool(variants["B"]["note_repairs"][i])}
                                        for i, t in enumerate(score["onsets"])],
-            "detected_onsets": detected.tolist(), "bars": rows}
+            "detected_onsets": detectors["default512"].tolist(),
+            "sensitive_backtracked_onsets": detectors["sensitive256_backtracked"].tolist(), "bars": rows}
 
 
 def write_listening_files(out: Path, movement: str, segment: np.ndarray, rows: list) -> dict:
     right = np.zeros(len(segment))
-    for row in rows:
-        first = round(row["t"] * WAV_SR)
-        if not 0 <= first < len(right):
+    expected = np.array([max(0, round(row["t"] * WAV_SR)) for row in rows])
+    labels = []
+    for row, first in zip(rows, expected):
+        if first >= len(right):
             raise ValueError(f"{movement} bar {row['label']} is outside segment")
         count = min(round(0.008 * WAV_SR), len(right) - first)
         frequency = 1800 if row["pass"] > 1 else 1200
@@ -488,28 +753,32 @@ def write_listening_files(out: Path, movement: str, segment: np.ndarray, rows: l
         click = np.cos(2 * np.pi * frequency * np.arange(count) / WAV_SR)
         click *= np.linspace(1, 0, count)
         right[first:first + count] += click
+        label_t = max(0.0, row["t"])
+        label = row["label"]
+        if row["t"] < 0:
+            label += f" [clipped from {row['t']:.3f} s]"
+        labels.append(f"{label_t:.3f}\t{label_t:.3f}\t{label}\n")
     target = out / f"click-{movement}.wav"
     sf.write(target, np.column_stack([segment, right]), WAV_SR, subtype="PCM_16")
-    (out / f"labels-{movement}.txt").write_text("".join(
-        f"{row['t']:.3f}\t{row['t']:.3f}\t{row['label']}\n" for row in rows))
+    (out / f"labels-{movement}.txt").write_text("".join(labels))
     # Read the actual PCM back; quiet samples inside a click are not new clicks.
     wav, sr = sf.read(target, dtype="int16", always_2d=True)
     active = np.flatnonzero(wav[:, 1])
     starts = active[np.r_[True, np.diff(active) > round(0.01 * sr)]]
-    expected = np.array([round(row["t"] * sr) for row in rows])
     if len(starts) != len(rows) or np.max(abs(starts - expected)) > 1:
         raise ValueError(f"Click read-back failed in {movement}")
     if sr != WAV_SR or wav.shape != (len(segment), 2):
         raise ValueError(f"WAV format or duration mismatch in {movement}")
     return {"anchors": len(rows), "wav_frames": len(wav), "wav_duration_s": len(wav) / sr,
+            "clipped_clicks": sum(row["t"] < 0 for row in rows),
             "clicks_read_back": len(starts), "maximum_click_error_samples": int(max(abs(starts - expected)))}
 
 
 def report(out: Path, tools: dict, scores: dict, sample_path: Path, bounds: list,
            gaps: list, test: dict, details: dict, phases: dict, sanity: dict) -> None:
     lines = ["# Offline alignment probe — Loriod 1961", "",
-             "These automatic anchors need a listening pass. No hand-tapped ground truth is available; "
-             "the real-data numbers below are onset-coincidence proxies, not bar accuracy.", "",
+             "The real-data numbers measure coincidence with detected onsets. "
+             "Bar accuracy still needs a listening pass.", "",
              "## Inputs and tools", "", f"- Reference SHA-256: `{REFERENCE_SHA256}` (verified).",
              f"- Piano samples SHA-256: `{sha256(sample_path)}`; viewer SHA-384 SRI verified."]
     lines += [f"- MEI {m} SHA-256: `{s['sha256']}`." for m, s in scores.items()]
@@ -530,99 +799,81 @@ def report(out: Path, tools: dict, scores: dict, sample_path: Path, bounds: list
               "", f"Parameters: `{json.dumps(PARAMETERS, sort_keys=True)}`.", "",
               "Choose the variant with the larger share of all MIDI note-ons within 50 ms of a detected "
               "recording onset (librosa onset_detect, 22050 Hz, hop 512, defaults otherwise); ties choose A. "
-              "Chords count once per note, as specified. No snapping to the proxy detector is used. "
-              "The first/last detected onsets define padded active spans for DTW, avoiding forced "
-              "alignment of musical attacks to segment boundaries. Within the path, matching DLNCO "
-              "attack evidence sets note correspondences. In intervals exceeding twice the local "
-              "median rate, exact-pitch filterbank peaks resolve attacks confused with a preceding "
-              "note's decaying onset feature; existing supported attacks are preserved. "
-              "The sounding-downbeat proxy uses Verovio time-map on events at the downbeat, "
-              "matching the supplied baseline's score-side definition. These include tied continuations: "
-              "57 bars have no time-map on event (8/18/31), while a further 11 tied downbeats "
-              "(2/0/9) have no fresh MIDI attack. Diagnostics distinguish downbeat_sounds and "
-              "downbeat_attack and flag the tied continuations.", "",
-              "Bar starts are interpolated between mapped unique note onsets, rather than read from the DTW path "
-              "inside rests. Before the first onset, extrapolate using the median of the first six local "
-              "onset-interval ratios. Thus segment-leading silence cannot force bar 1 to time zero. "
-              "This interpolation assumes a steady local rate across each rest and cannot locate an unobserved "
-              "tempo change or pause inside it. The final bar duration uses an extrapolated score-end time, "
-              "not segment trailing silence. Monotonicity repairs, if any, are flagged.", "",
+              "Chords count once per note. The default detector also defines padded active spans for DTW. "
+              "Matching DLNCO peaks select note correspondences within the path, with an exact-pitch "
+              "filterbank check for attacks next to long pauses.", "",
+              "After selection, tuning-compensated 88-key CQT flux (fundamental plus 2nd and 3rd "
+              "harmonics), sustained post-attack magnitude rise, spectral specificity, and broadband "
+              "onset strength score attack feet at hop 128 across a ±1.5 s window around DTW. "
+              "Non-repeated pitches are gated by sustained magnitude rise so transient hammer bleed "
+              "from other keys cannot hijack an onset; repeated pitches use flux and a tighter DTW "
+              "tether. A monotone Viterbi path balances exact-pitch evidence with DTW proximity "
+              "and asymmetric inter-onset compression penalties.", "",
+              "Bar starts are interpolated between note onsets. The opening rest is extrapolated "
+              "using the median of the first six local onset-interval ratios. Movement I's opening "
+              "downbeat precedes the reference copy. The JSON retains that negative estimate. "
+              "The listening WAV click and Audacity label are clamped to 0 s.", "",
               "## Known-truth self-test", "", test["optimistic"], "",
-              "Performed/score rate is 1.025 + 0.225 sin(2πt/L), spanning 0.8–1.25. "
-              "Its integral sets the note times; there is 1 s leading silence, 3 s trailing silence, "
-              "and an extra 1.5 s pause at the sounding bar nearest the movement midpoint. "
-              "The aligner receives no timing truth. Errors include all played bars, including rests.", "",
-              "| Movement | Variant | Median ms | p95 ms | Max ms |", "|---|---|---:|---:|---:|"]
-    for m in MOVEMENTS:
-        for v, row in test["movements"][m]["variants"].items():
+              "Performed/score rate is 1.025 + 0.225 sin(2πt/L), spanning 0.8–1.25, with 1 s "
+              "leading silence and a 1.5 s pause near the middle. Errors include every played bar.", "",
+              "| Movement | Alignment | Median ms | p95 ms | Max ms |", "|---|---|---:|---:|---:|"]
+    for m, result in test["movements"].items():
+        for v, row in {**result["variants"], "refined": result["refined"]}.items():
             lines.append(f"| {m} | {v} | {row['median_ms']:.1f} | {row['p95_ms']:.1f} | {row['max_ms']:.1f} |")
-    lines += ["", f"Variant A p95 ≤100 ms in every movement: **{'PASS' if test['passed'] else 'FAIL'}**.", "",
+    lines += ["", "Required in every movement: A p95 ≤100 ms, refined p95 ≤40 ms and max ≤60 ms. "
+              f"**{'PASS' if test['passed'] else 'FAIL'}**.", "",
               "## Real-data onset proxies", "",
-              "| Movement | Variant | Note-ons ≤50 ms | Note median ms | Sounding bars ≤100 ms | Bar median ms | Chosen |",
-              "|---|---|---:|---:|---:|---:|---|"]
+              "The default hop-512 detector contributes to DTW and variant selection. The sensitive "
+              "hop-256 detector (delta 0.02, wait 4, backtrack on) is not used by DTW or variant "
+              "selection, but it shares librosa's spectral-flux onset-strength family with the refiner's "
+              "broadband term, so post-refinement onset coincidence is partly circular. Nearest-onset "
+              "distances can also count a nearby wrong note as a match. "
+              "The 68 rest/tied downbeats (57 rests, 11 tied continuations) are unchecked by either proxy.", ""]
     for m, detail in details.items():
-        for v, p in detail["proxies"].items():
-            lines.append(f"| {m} | {v} | {p['note_within_50ms']:.1%} | {p['note_median_ms']:.1f} | "
-                         f"{p['downbeat_within_100ms']:.1%} | {p['downbeat_median_ms']:.1f} | "
-                         f"{'yes' if v == detail['chosen_variant'] else ''} |")
-    lines += ["", "The supplied linear-baseline sounding-downbeat shares are I 39%, II 56%, III 20%. "
-              "These use a nearest-onset metric: wrong repeated or nearby notes can still score well. "
-              "Resting downbeats are excluded from this proxy and need listening checks.", ""]
+        a, b = (detail["proxies"][v]["note_within_50ms"] for v in ("A", "B"))
+        lines.append(f"- {m}: chose {detail['chosen_variant']} (weighted note-ons within 50 ms, "
+                     f"A {a:.1%}, B {b:.1%}). Unchecked downbeats: {detail['unchecked_rest_or_tied_bars']}.")
+    for detector in ("default512", "sensitive256_backtracked"):
+        lines += ["", f"### {detector}", "",
+                  "| Movement | Alignment | Unique onsets ≤50 ms / ≤100 ms | Median / p95 ms | "
+                  "Attack downbeats ≤50 ms / ≤100 ms | Median / p95 ms |",
+                  "|---|---|---:|---:|---:|---:|"]
+        for m, detail in details.items():
+            for v, summary in detail["onset_proxies"][detector].items():
+                cells = [f"| {m} | {v}"]
+                for p in (summary["unique_onsets"], summary["attack_downbeats"]):
+                    cells.append(f"{p['within_50ms']}/{p['count']} / {p['within_100ms']}/{p['count']} "
+                                 f"| {p['median_ms']:.1f} / {p['p95_ms']:.1f}")
+                lines.append(" | ".join(cells) + " |")
+    priority_flags = {"onset_refinement_over_50ms", "low_attack_support",
+                      "long_rest_interpolation_over_2s", "attack_downbeat_far_from_onset",
+                      "opening_downbeat_precedes_reference"}
+    lines += ["", "## Spot-check first", "",
+              "Priority bars for listening checks: moved >50 ms (`onset_refinement_over_50ms`), "
+              "weak attack support (`low_attack_support`), far from sensitive onset "
+              "(`attack_downbeat_far_from_onset`), long rest interpolation (`long_rest_interpolation_over_2s`), "
+              "or negative opening anchor (`opening_downbeat_precedes_reference`). "
+              "Additional diagnostic-only flags (tied continuations, A/B-only duration/repair notes) "
+              "remain in `diagnostics.json`.", ""]
+    other_only = 0
     for m, detail in details.items():
-        chosen = detail["chosen_variant"]
-        p = detail["proxies"][chosen]["downbeat_within_100ms"]
-        lines.append(f"- {m}: choose {chosen}; {p:.1%} vs {BASELINE[m]:.0%} baseline — "
-                     f"{'beats baseline' if p > BASELINE[m] else 'DOES NOT BEAT baseline; inspect flags and sparse/repeated texture'}. "
-                     f"Opening-rate estimates A/B: {detail['opening_rate']['A']:.3f}/{detail['opening_rate']['B']:.3f}.")
-        opening = detail["unclipped_opening_t"][chosen]
-        if opening < 0:
-            lines.append(f"  **Input conflict:** extrapolated opening downbeat is {opening:.3f} s, "
-                         "before the reference copy begins. At the inferred local rate, this transfer "
-                         "contains less than the full opening rest. "
-                         "The exported first anchor/click is clipped to 0 s, explicitly flagged; "
-                         "the negative musical estimate is retained in diagnostics. An in-segment click "
-                         "cannot represent a downbeat before the file starts.")
-    lines += ["", "Sparse-texture probe: " + "; ".join(
-        f"{m} chosen {d['chosen_variant']}: "
-        f"{d['proxies'][d['chosen_variant']]['note_within_50ms']:.1%} of note-ons ≤50 ms, "
-        f"{sum(bool(b['flags']) for b in d['bars'])}/{len(d['bars'])} bars flagged"
-        for m, d in details.items()) + ". "
-        "The onset proxies show no movement-wide collapse through II's repeats or III's sparse texture "
-        "when both variants beat their supplied linear baseline. This is not evidence for the timing "
-        "of silent downbeats: rate changes inside rests remain unobserved, and the duration flags "
-        "identify unusual stretches to inspect.", ""]
-    for m in MOVEMENTS:
-        for v, result in test["movements"][m]["variants"].items():
-            outliers = [(bar["label"], error) for bar, error in zip(
-                scores[m]["bars"], result["bar_errors_ms"]) if error > 100]
-            if outliers:
-                lines.append(f"- Known-truth outliers >100 ms, {m}/{v}: " + ", ".join(
-                    f"bar {label} ({error:.1f} ms)" for label, error in outliers) + ".")
-    broken = [(m, v) for m, d in details.items() for v, p in d["proxies"].items()
-              if p["downbeat_within_100ms"] <= BASELINE[m]]
-    lines.append("- Variants failing the supplied baseline (potentially broken): " +
-                 (", ".join(f"{m}/{v}" for m, v in broken) if broken else
-                  "none. Local errors remain possible in either variant.") + "\n")
-    lines += ["", "## Listen first", "",
-              "Flags include each variant's performed/score bar-duration ratio outside [0.5, 2] × its "
-              "movement median, A/B bar-start disagreement >100 ms, sounding downbeats >100 ms from a "
-              "detected onset, and any monotonicity repair. A flagged rejected variant can implicate an "
-              "otherwise plausible chosen anchor. Flags are uncertainty indicators, not measured errors.", ""]
-    for m, detail in details.items():
-        flagged = [row for row in detail["bars"] if row["flags"]]
-        lines += [f"### {m}: {len(flagged)} flagged bars", ""]
-        lines += [f"- {row['label']} at {row['t']:.3f} s: {', '.join(row['flags'])}." for row in flagged]
-        if not flagged:
-            lines.append("No proxy flags; still check opening rests and sparse passages.")
-        lines.append("")
+        flagged = [row for row in detail["bars"] if priority_flags.intersection(row["flags"])]
+        other_only += sum(bool(row["flags"]) and not priority_flags.intersection(row["flags"])
+                          for row in detail["bars"])
+        for row in flagged:
+            shown = [f for f in row["flags"] if f in priority_flags]
+            lines.append(f"- {m} bar {row['label']} at {row['t']:.3f} s "
+                         f"({row['refinement_delta_ms']:+.1f} ms from chosen DTW) — {', '.join(shown)}.")
+    lines.append(f"\n({other_only} additional bars carry diagnostic-only flags in `diagnostics.json`.)")
+    lines.append("")
     lines += ["## Output read-back sanity", ""]
     for m, row in sanity.items():
         lines.append(f"- {m}: {row['anchors']} anchors, WAV {row['wav_duration_s']:.6f} s "
                      f"({row['wav_frames']} frames), {row['clicks_read_back']} clicks read back; "
-                     f"max click offset {row['maximum_click_error_samples']} samples. "
+                     f"{row['clipped_clicks']} clipped, max click offset {row['maximum_click_error_samples']} samples. "
                      f"Expected anchors/clicks: {COUNTS[m]}.")
     lines += ["", "Click WAVs are 44.1 kHz, PCM 16-bit stereo: reference mono downmix on the left, "
-              "clicks alone on the right. Each click starts at full amplitude at its rounded JSON anchor, "
+              "clicks alone on the right. Each click starts at full amplitude at its clamped anchor sample, "
               "lasts 8 ms, and is 1200 Hz on pass 1 or 1800 Hz on later passes.", "",
               "In Audacity, open click-I.wav (then II and III), and use File → Import → Labels to load "
               "the matching labels-I.txt. Labels are segment-relative bar numbers; ‘(2)’ means pass 2. "
@@ -646,12 +897,46 @@ def main(argv=None) -> int:
     parser.add_argument("--reference", type=Path, help="local MP3 with the verified reference hash")
     parser.add_argument("--samples", type=Path, default=RUNS / "audio-sync-ref" / "acoustic_grand_piano-mp3.js")
     parser.add_argument("--out", type=Path, default=RUNS / "audio-sync-2026-11-15")
+    parser.add_argument("--sources-from", type=Path, help="copy movement sources from this recording JSON")
+    parser.add_argument("--draft-out", type=Path, help="combined recording JSON (default: OUT/SOURCES_FROM basename)")
+    parser.add_argument("--allow-overwrite-anchors", action="store_true",
+                        help="allow --sources-from when the source JSON has non-dtw anchors or matches output path")
     parser.add_argument("--self-test", action="store_true", help="known-truth synthetic test; no reference needed")
     args = parser.parse_args(argv)
     if not args.self_test and args.reference is None:
         parser.error("--reference is required unless --self-test is used")
-    if not args.out.resolve().is_relative_to(RUNS.resolve()):
+    if not args.self_test and not args.out.resolve().is_relative_to(RUNS.resolve()):
         parser.error("--out must be inside validation/runs/")
+    if args.draft_out and not args.sources_from:
+        parser.error("--draft-out requires --sources-from")
+    if args.self_test and args.sources_from:
+        parser.error("--sources-from requires a reference run")
+    sources, draft_path = {}, None
+    if args.sources_from:
+        draft_path = args.draft_out or args.out / args.sources_from.name
+        if not draft_path.resolve().is_relative_to(RUNS.resolve()):
+            parser.error("--draft-out must be inside validation/runs/")
+        reserved = {"anchors.json", "diagnostics.json", "report.md"} | {
+            name for m in MOVEMENTS for name in (f"click-{m}.wav", f"labels-{m}.txt")}
+        reserved_paths = {(args.out / name).resolve() for name in reserved}
+        if draft_path.resolve() in reserved_paths:
+            parser.error("--draft-out would overwrite another alignment output")
+        if args.sources_from.resolve() in reserved_paths:
+            parser.error("--sources-from would be overwritten by alignment outputs; pass a distinct --out")
+        if not args.allow_overwrite_anchors and draft_path.resolve() == args.sources_from.resolve():
+            parser.error("refusing to overwrite --sources-from in place; pass a distinct --draft-out or --allow-overwrite-anchors")
+        existing = json.loads(args.sources_from.read_text())
+        non_dtw = 0
+        for m in MOVEMENTS:
+            mvt_obj = existing.get("movements", {}).get(m, {})
+            entries = mvt_obj.get("sources")
+            if not isinstance(entries, list):
+                parser.error(f"--sources-from has no sources list for movement {m}")
+            non_dtw += sum(a.get("how") not in (None, "dtw") for a in mvt_obj.get("anchors", []))
+            sources[m] = entries
+        if non_dtw and not args.allow_overwrite_anchors:
+            parser.error(f"--sources-from contains {non_dtw} non-dtw (corrected/tapped) anchors; "
+                         "pass --allow-overwrite-anchors to discard them")
     tools = versions()
     phases = {"imports": load_started - started}
     scores = load_scores()
@@ -692,27 +977,27 @@ def main(argv=None) -> int:
         target = make_features(audio=mono)
         detected = target["detected_onsets"]
         phases[f"{m} recording features and onset detector"] = time.perf_counter() - phase
-        variants, proxies = {}, {}
-        for v in ("A", "B"):
-            phase = time.perf_counter()
-            variants[v] = align(score, source_features[m][v], target)
-            # A transfer may start after the extrapolated first downbeat. Keep
-            # the estimate in diagnostics, but its listening cue can only begin
-            # at the file boundary. Never conceal this input conflict.
-            if variants[v]["bars"][0] < 0:
-                variants[v]["bars"][0] = 0.0
-            variants[v]["bars"] = variants[v]["bars"].round(3)
-            proxies[v] = onset_proxy(score, variants[v], detected)
-            phases[f"{m} DTW {v}"] = time.perf_counter() - phase
+        phase = time.perf_counter()
+        variants, proxies, chosen = compare_variants(score, source_features[m], target)
+        phases[f"{m} DTW A and B"] = time.perf_counter() - phase
+        for v in variants:
             log(f"Real {m} {v}: note-ons ≤50ms {proxies[v]['note_within_50ms']:.1%}; "
-                f"sounding bars ≤100ms {proxies[v]['downbeat_within_100ms']:.1%}")
-        chosen = max(("A", "B"), key=lambda v: proxies[v]["note_within_50ms"])
-        details[m] = diagnostics(score, variants, proxies, chosen, detected, len(segment) / WAV_SR)
+                f"attack downbeats ≤100ms {proxies[v]['downbeat_within_100ms']:.1%}")
+        phase = time.perf_counter()
+        refined = refine_onsets(score, mono, variants[chosen], variants["B" if chosen == "A" else "A"],
+                                target["tuning_cents"])
+        detectors = {"default512": detected, "sensitive256_backtracked": sensitive_onsets(mono)}
+        details[m] = diagnostics(score, variants, proxies, chosen, refined, detectors, len(segment) / WAV_SR)
+        phases[f"{m} onset refinement and diagnostics"] = time.perf_counter() - phase
+        p = details[m]["onset_proxies"]["sensitive256_backtracked"]["refined"]["attack_downbeats"]
+        log(f"Real {m} refined: sensitive attack downbeats ≤100ms {p['within_100ms']}/{p['count']}")
         details[m]["recording_tuning_cents"] = target["tuning_cents"]
         rows = details[m]["bars"]
         times = np.array([row["t"] for row in rows])
         if not np.all(np.diff(times) > 0):
             raise ValueError(f"Rounded anchors are not strictly increasing in {m}")
+        if m != "I" and times[0] < 0:
+            raise ValueError(f"{m}: opening anchor is outside the segment")
         anchors[m] = {"anchors": [{"measure": row["measure"], "pass": row["pass"],
                                    "t": row["t"], "how": "dtw"} for row in rows]}
         phase = time.perf_counter()
@@ -725,6 +1010,10 @@ def main(argv=None) -> int:
                             "movements": {m: [round(bounds[i], 2), round(bounds[i + 1], 2)]
                                           for i, m in enumerate(MOVEMENTS)}}, "movements": anchors}
     write_json(args.out / "anchors.json", result)
+    if draft_path:
+        draft_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(draft_path, {**result, "movements": {m: {**a, "sources": sources[m]}
+                                                      for m, a in anchors.items()}})
     phases["total this invocation"] = time.perf_counter() - started
     write_json(args.out / "diagnostics.json", {"parameters": PARAMETERS, "tools": tools,
                "self_test": test, "phases_seconds": phases, "sanity": sanity, "movements": details})

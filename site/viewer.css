@@ -132,9 +132,14 @@ h1, h2 { font-weight: 600; line-height: 1.25; }
 #recording-meta { flex: 1 1 18em; min-width: 0; }
 #recording-meta p { margin: 0 0 6px; }
 #recording-status { color: var(--muted); }
+#recording-privacy { color: var(--muted); font-size: 0.85rem; }
 #calibration-host h2 { font-size: 1.05rem; }
+#calibration-host h3 { font-size: 0.95rem; margin-block: 0.9rem 0.25rem; }
+#calibration-host input[type="number"] { width: 7em; }
+#calibration-host [data-cal-bar-info] { margin-inline-start: 0.5rem; }
 .calibration-controls, #calibration-host li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block: 6px; }
-#calibration-host ul { list-style: none; padding: 0; }
+#calibration-host .button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+#calibration-host ul, #calibration-host ol { list-style: none; padding: 0; }
 #calibration-host pre { white-space: pre-wrap; }
 
 .panes {
